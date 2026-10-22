@@ -745,7 +745,7 @@ void PairPODKokkos<DeviceType>::grow_atoms(int Ni)
     if (localeapod) {
       MemKK::realloc_kokkos(d_ks, "pair_pod:ks", nimax);
       MemKK::realloc_kokkos(d_kn, "pair_pod:kn", nimax);
-      int envtmpmem = 1 + 2*nMaxActiveClusters;
+      int envtmpmem = 1 + nMaxActiveClusters;
       MemKK::realloc_kokkos(pd, "pair_pod:pd", nimax * envtmpmem);
     }
     else if (eapod) {
@@ -1928,10 +1928,8 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
   const int nActMax = nMaxActiveClusters;
 
   int totIters = Ni * nActMax;
-  auto D       = Kokkos::subview(pd, std::make_pair(0, totIters));
-  auto dD_dpca = Kokkos::subview(pd, std::make_pair(totIters, 2*totIters));
-  auto pca     = Kokkos::subview(pd, std::make_pair(2*totIters, 2*totIters + Ni));
-  auto U       = pca; // reuse buffer
+  auto U = Kokkos::subview(pd, std::make_pair(0, Ni));
+  auto P = Kokkos::subview(pd, std::make_pair(Ni, Ni + totIters));
 
   auto proj = Proj;
   auto cent = Centroids;
@@ -1947,19 +1945,20 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
   auto kn = d_kn;
 
   // 1) PCA + active cluster search
-  Kokkos::parallel_for("pca_and_active_clusters",
-    Kokkos::RangePolicy<DeviceType>(0, Ni),
-    KOKKOS_LAMBDA(const int i) {
+  // 2) Pk, ei, cp, U
+  Kokkos::parallel_for("MoE_clusters_D_dD_Pk_ei_cp_U",
+    Kokkos::RangePolicy<DeviceType>(0, Ni), KOKKOS_LAMBDA(const int i) {
       const int typei = tyai[i];
+      const int nc    = typei * nCoeff;
       const int ncdt  = typei * nDes;
       const int ncct  = typei * nCls;
 
+      // PCA
       KK_ACC_FLOAT pcai = 0.0;
-      for (int m = 0; m < nDes; ++m) {
+      for (int m = 0; m < nDes; ++m)
         pcai += static_cast<KK_ACC_FLOAT>(proj[ncdt + m] * B[i + Ni * m]);
-      }
-      pca[i] = static_cast<KK_FLOAT>(pcai);
 
+      // Active cluster search
       // lower_bound on redges[ncct + k], ks in [0, nCls-1]
       int lo = 0, hi = nCls;
       while (lo < hi) {
@@ -1967,10 +1966,10 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
         if (static_cast<KK_ACC_FLOAT>(redges[ncct + mid]) < pcai) lo = mid + 1;
         else                           hi = mid;
       }
-      const int ksi = lo;
+      const int kl = lo;
 
       // upper_bound on ledges[ncct + k], ke in [ks+1, min(ks+nActMax,nCls))
-      hi = ksi + nActMax;
+      hi = kl + nActMax;
       if (hi > nCls) hi = nCls;
       lo++;
       while (lo < hi) {
@@ -1978,21 +1977,14 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
         if (static_cast<KK_ACC_FLOAT>(ledges[ncct + mid]) <= pcai) lo = mid + 1;
         else                            hi = mid;
       }
+      const int kni = lo - kl;
 
-      ks[i] = ksi;
-      kn[i] = lo - ksi;   // ke - ks
-    }
-  );
+      ks[i] = kl;
+      kn[i] = kni;   // ke - ks
 
-  // 2) D, dD/dpca, Pk, ei, cp, U
-  Kokkos::parallel_for("D_dD_Pk_ei_cp_U",
-    Kokkos::RangePolicy<DeviceType>(0, Ni), KOKKOS_LAMBDA(const int i) {
-      const int kl    = ks[i];
-      const int kni   = kn[i];
-      const int typei = tyai[i];
+      // 2) Pk, ei, cp, U
 
-      const int nc    = nCoeff * typei;
-      const int kncct = kl + nCls * typei;
+      const int kncct = kl + ncct;
       const int knc   = 1 + nc + kl * nDes;
 
       KK_ACC_FLOAT sumfDi = 0.0;
@@ -2000,7 +1992,7 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
       int kr = 0;               // reference cluster: largest weight
       KK_FLOAT Dmax = 0.0;
 
-      const KK_FLOAT pcai = pca[i];
+      KK_FLOAT D[3], dD_dpca[3];
       KK_FLOAT fcut, dfcut;
       for (int k = 0; k < kni; ++k) {
         const int kg = k + kncct;
@@ -2015,9 +2007,8 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
         const KK_FLOAT fDk   = fcut * invDk;
         const KK_FLOAT dfDkdpc = static_cast<KK_FLOAT>(2.0) * pc * invDk * (dfcut - fDk);
 
-        const int idx = i + Ni * k;
-        D[idx]       = fDk;
-        dD_dpca[idx] = dfDkdpc;
+        D[k] = fDk;
+        dD_dpca[k] = dfDkdpc;
 
         sumfDi += static_cast<KK_ACC_FLOAT>(fDk);
         S      += static_cast<KK_ACC_FLOAT>(dfDkdpc);
@@ -2034,9 +2025,8 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
       KK_ACC_FLOAT eival = static_cast<KK_ACC_FLOAT>(cefs[nc]);
       KK_ACC_FLOAT ud    = 0.0;
       for (int k = 0; k < kni; ++k) {
-        const int idx = i + Ni * k;
-        const KK_FLOAT Pk = static_cast<KK_FLOAT>(static_cast<KK_ACC_FLOAT>(D[idx]) * sumfDi);
-        D[idx] = Pk;
+        const KK_FLOAT Pk = static_cast<KK_FLOAT>(static_cast<KK_ACC_FLOAT>(D[k]) * sumfDi);
+        P[i + Ni*k] = Pk;
         if (k == kr) {
           eival += Er * static_cast<KK_ACC_FLOAT>(Pk);
           continue;
@@ -2045,7 +2035,7 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
         for (int m = 0; m < nDes; ++m)
           sumE += static_cast<KK_ACC_FLOAT>(cefs[m + knc + k*nDes] * B[i + Ni*m]);
         eival += sumE * static_cast<KK_ACC_FLOAT>(Pk);
-        ud += (static_cast<KK_ACC_FLOAT>(dD_dpca[idx]) - S * static_cast<KK_ACC_FLOAT>(Pk)) * (sumE - Er);
+        ud += (static_cast<KK_ACC_FLOAT>(dD_dpca[k]) - S * static_cast<KK_ACC_FLOAT>(Pk)) * (sumE - Er);
       }
       ei[i] = static_cast<KK_FLOAT>(eival);
       U[i]  = static_cast<KK_FLOAT>(ud * sumfDi);
@@ -2064,7 +2054,7 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
 
       KK_ACC_FLOAT sum = static_cast<KK_ACC_FLOAT>(U[i] * proj[m + nDes*typei]);
       for (int k = 0; k < kni; ++k)
-        sum += static_cast<KK_ACC_FLOAT>(cefs[knc + k*nDes] * D[i + Ni*k]);
+        sum += static_cast<KK_ACC_FLOAT>(cefs[knc + k*nDes] * P[i + Ni*k]);
 
       cb[i + Ni*m] = static_cast<KK_FLOAT>(sum);
   });
