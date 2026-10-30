@@ -749,7 +749,7 @@ void PairPODKokkos<DeviceType>::grow_atoms(int Ni)
       MemKK::realloc_kokkos(pd, "pair_pod:pd", nimax * envtmpmem);
     }
     else if (eapod) {
-      int envtmpmem = 1 + nComponents + 3*nClusters;
+      int envtmpmem = 1 + 2*nComponents + 3*nClusters;
       MemKK::realloc_kokkos(pd, "pair_pod:pd", nimax * envtmpmem);
     }
     Kokkos::deep_copy(numij, 0);
@@ -1997,6 +1997,8 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
 
       KK_ACC_FLOAT sumfDi = 0.0;
       KK_ACC_FLOAT S      = 0.0;
+      int kr = 0;               // reference cluster: largest weight
+      KK_FLOAT Dmax = 0.0;
 
       const KK_FLOAT pcai = pca[i];
       KK_FLOAT fcut, dfcut;
@@ -2019,30 +2021,34 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
 
         sumfDi += static_cast<KK_ACC_FLOAT>(fDk);
         S      += static_cast<KK_ACC_FLOAT>(dfDkdpc);
+        if (fDk > Dmax) { Dmax = fDk; kr = k; }
       }
       sumfDi = static_cast<KK_ACC_FLOAT>(1.0) / sumfDi;
 
+      // U = dE/dpca with the energies relative to the reference cluster r, as CPU
+      // EAPOD::peratom_local_environment_descriptors(): no cancelling terms of order E/pc
+      KK_ACC_FLOAT Er = 0.0;
+      for (int m = 0; m < nDes; ++m)
+        Er += static_cast<KK_ACC_FLOAT>(cefs[m + knc + kr*nDes] * B[i + Ni*m]);
+
       KK_ACC_FLOAT eival = static_cast<KK_ACC_FLOAT>(cefs[nc]);
-      KK_ACC_FLOAT T     = 0.0;
-      KK_ACC_FLOAT A     = 0.0;
+      KK_ACC_FLOAT ud    = 0.0;
       for (int k = 0; k < kni; ++k) {
-        int idx = knc + k*nDes;
+        const int idx = i + Ni * k;
+        const KK_FLOAT Pk = static_cast<KK_FLOAT>(static_cast<KK_ACC_FLOAT>(D[idx]) * sumfDi);
+        D[idx] = Pk;
+        if (k == kr) {
+          eival += Er * static_cast<KK_ACC_FLOAT>(Pk);
+          continue;
+        }
         KK_ACC_FLOAT sumE = 0.0;
         for (int m = 0; m < nDes; ++m)
-          sumE += static_cast<KK_ACC_FLOAT>(cefs[m + idx] * B[i + Ni*m]);
-
-        idx = i + Ni * k;
-        const KK_FLOAT Pk  = static_cast<KK_FLOAT>(static_cast<KK_ACC_FLOAT>(D[idx]) * sumfDi);
-        const KK_FLOAT cpk = static_cast<KK_FLOAT>(sumE * sumfDi);
-
-        D[idx] = Pk;
-
+          sumE += static_cast<KK_ACC_FLOAT>(cefs[m + knc + k*nDes] * B[i + Ni*m]);
         eival += sumE * static_cast<KK_ACC_FLOAT>(Pk);
-        T     += static_cast<KK_ACC_FLOAT>(cpk * Pk);
-        A     += static_cast<KK_ACC_FLOAT>(cpk * dD_dpca[idx]);
+        ud += (static_cast<KK_ACC_FLOAT>(dD_dpca[idx]) - S * static_cast<KK_ACC_FLOAT>(Pk)) * (sumE - Er);
       }
       ei[i] = static_cast<KK_FLOAT>(eival);
-      U[i]  = static_cast<KK_FLOAT>(A - S * T);
+      U[i]  = static_cast<KK_FLOAT>(ud * sumfDi);
   });
 
   // 3) Environment force coefficients: O(Mdesc * nActiveClusters)
@@ -2072,6 +2078,7 @@ void PairPODKokkos<DeviceType>::blockatom_environment_descriptors(t_pod_1d ei, t
   auto D = Kokkos::subview(pd, std::make_pair(2 * Ni * nClusters, 3 * Ni * nClusters));
   auto pca = Kokkos::subview(pd, std::make_pair(3 * Ni * nClusters, 3 * Ni * nClusters + Ni * nComponents));
   auto sumD = Kokkos::subview(pd, std::make_pair(3 * Ni * nClusters + Ni * nComponents, 3 * Ni * nClusters + Ni * nComponents + Ni));
+  auto Upca = Kokkos::subview(pd, std::make_pair(3 * Ni * nClusters + Ni * nComponents + Ni, 3 * Ni * nClusters + 2 * Ni * nComponents + Ni));
 
   auto proj = Proj;
   auto cent = Centroids;
@@ -2145,28 +2152,36 @@ void PairPODKokkos<DeviceType>::blockatom_environment_descriptors(t_pod_1d ei, t
     cb[n + Ni*m] = sum;
   });
 
+  // dE/dpca about the cluster of largest weight, as CPU EAPOD::peratom_environment_descriptors():
+  // no cancelling terms of order cp/pc next to a centroid
+  Kokkos::parallel_for("env_pca_derivative", Kokkos::RangePolicy<DeviceType>(0,Ni), KOKKOS_LAMBDA(int i) {
+    int typei = tyai[i];
+    int kr = 0;
+    for (int k = 1; k < nCls; k++)
+      if (D[i + Ni*k] > D[i + Ni*kr]) kr = k;
+    const KK_FLOAT cpr = cp[i + Ni*kr];
+    KK_FLOAT pdk = 0.0;
+    for (int k = 0; k < nCls; k++)
+      if (k != kr) pdk += P[i + Ni*k] * (cp[i + Ni*k] - cpr);
+    for (int n = 0; n < nCom; n++) {
+      KK_FLOAT G = 0.0, u = 0.0;
+      for (int k = 0; k < nCls; k++) {
+        KK_FLOAT D2 = 2 * D[i + Ni*k] * D[i + Ni*k];
+        KK_FLOAT dD_dpca = D2 * (cent[n + k * nCom + nCls*nCom*typei] - pca[i + Ni*n]);
+        G += dD_dpca;
+        if (k != kr) u += dD_dpca * (cp[i + Ni*k] - cpr);
+      }
+      Upca[i + Ni*n] = (sumD[i] != static_cast<KK_FLOAT>(0.0)) ? (u - G * pdk) / sumD[i] : static_cast<KK_FLOAT>(0.0);
+    }
+  });
+
   Kokkos::parallel_for("base_env_coefficients", Kokkos::RangePolicy<DeviceType>(0,totalIterations), KOKKOS_LAMBDA(int idx) {
     int i = idx % Ni;
     int m = idx / Ni;
     int typei = tyai[i];
-    KK_FLOAT S1 = 1/sumD[i];
-    KK_FLOAT S2 = sumD[i]*sumD[i];
     KK_FLOAT sum = 0.0;
-    for (int j=0; j<nCls; j++) {
-      KK_FLOAT dP_dB = 0.0;
-      for (int k = 0; k < nCls; k++) {
-        KK_FLOAT dP_dD = -D[i + Ni*j] / S2;
-        if (k==j) dP_dD += S1;
-        KK_FLOAT dD_dB = 0.0;
-        KK_FLOAT D2 = 2 * D[i + Ni*k] * D[i + Ni*k];
-        for (int n = 0; n < nCom; n++) {
-          KK_FLOAT dD_dpca = D2 * (cent[n + k * nCom + nCls*nCom*typei] - pca[i + Ni*n]);
-          dD_dB += dD_dpca * proj[n + m * nCom + nCom*nDes*typei];
-        }
-        dP_dB += dP_dD * dD_dB;
-      }
-      sum += cp[i + Ni*j]*dP_dB;
-    }
+    for (int n = 0; n < nCom; n++)
+      sum += Upca[i + Ni*n] * proj[n + m * nCom + nCom*nDes*typei];
     cb[i + Ni*m] += sum;
   });
 }

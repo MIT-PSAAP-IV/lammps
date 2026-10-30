@@ -979,6 +979,7 @@ double EAPOD::peratom_local_environment_descriptors(double *cb, double *bd, doub
   double fcut, dfcut;   // fcut(pc), dfcut/dpc
   double sumfDi = 0.0;
   double S      = 0.0;
+  int kr = 0;           // reference cluster: largest weight
   for (int k = 0; k < kn; k++) {
     double pc        = pca - cent[k];
     double inv_rcut2 = (pc >= 0.0) ? invrcut2[k] : invlcut2[k];
@@ -993,26 +994,35 @@ double EAPOD::peratom_local_environment_descriptors(double *cb, double *bd, doub
     dD_dpca[k] = dfDkdpc;
     sumfDi    += fDk;
     S         += dfDkdpc;
+    if (fDk > D[kr]) kr = k;
   }
   sumfDi = 1.0 / sumfDi;
 
+  // U = dE/dpca = sum_k E_k dP_k/dpca = sum_k (g_k - P_k G) E_k, g_k = (dD_k/dpca) / sum D, G = sum_k g_k.
+  // with the energies relative to the reference cluster, d_k = E_k - E_r, this is sum_{k!=r} (g_k - P_k G) d_k.
+  // next to a centroid g_r ~ 1/pc and P_k ~ pc^2 (k != r): the terms of order E/pc that cancel in the expanded
+  // form never appear
   double ei = coeff[nc];
   double *ceffs = &coeff[1 + ks*Mdesc + nc];
-  double T  = 0.0;
-  double A  = 0.0;
+  double Er = 0.0;
+  for (int m = 0; m < Mdesc; m++)
+    Er += ceffs[m + kr*Mdesc] * bd[m];
+  double ud = 0.0;
   for (int k = 0; k < kn; k++) {
+    double Pk = D[k] * sumfDi;
+    D[k] = Pk;
+    if (k == kr) {
+      ei += Er * Pk;
+      continue;
+    }
     double sumE = 0.0;
     for (int m = 0; m < Mdesc; m++)
       sumE += ceffs[m + k*Mdesc] * bd[m];
-    double Pk = D[k] * sumfDi;
-    double cpk = sumE * sumfDi;
-    D[k]  = Pk;
-    ei    += sumE * Pk;
-    T     += cpk * Pk;
-    A     += cpk * dD_dpca[k];
+    ei += sumE * Pk;
+    ud += (dD_dpca[k] - S * Pk) * (sumE - Er);
   }
 
-  const double U = A - S * T;
+  const double U = ud * sumfDi;
   for (int m = 0; m < Mdesc; m++) {
     double sum = U * proj[m];
     for (int k = 0; k < kn; k++)
@@ -1081,25 +1091,36 @@ double EAPOD::peratom_environment_descriptors(double *cb, double *bd, double *tm
     cb[m] = sum;
   }
 
-  for (int m = 0; m<Mdesc; m++) {
-    double S1 = 1.0/sumD;
-    double S2 = S1*S1;
-    double sum = 0.0;
-    for (int j=0; j<nClusters; j++) {
-      double dP_dB = 0.0;
-      for (int k = 0; k < nClusters; k++) {
-        double dP_dD = -D[j] * S2;
-        if (k==j) dP_dD += S1;
-        double dD_dB = 0.0;
-        double D2 = 2 * D[k] * D[k];
-        for (int n = 0; n < nComponents; n++) {
-          double dD_dpca = D2 * (cent[n + k * nComponents + nClusters*nComponents*typei] - pca[n]);
-          dD_dB += dD_dpca * proj[n + m * nComponents + nComponents*Mdesc*typei];
-        }
-        dP_dB += dP_dD * dD_dB;
-      }
-      sum += cp[j]*dP_dB;
+  // dE/dpca_n = sum_k cp_k dP_k/dpca_n = (sum_{k!=r} dD_k/dpca_n d_k - G_n sum_{k!=r} P_k d_k) / sum D with
+  // d_k = cp_k - cp_r about the cluster r of largest weight and G_n = sum_k dD_k/dpca_n: next to a centroid
+  // dD_r/dpca ~ D_r/pc and P_k ~ pc^2 (k != r), and the terms of order cp/pc that cancel in the expanded form
+  // sum_k cp_k (dD_k - P_k G) never appear
+  double *U = &tm[3*nClusters + nComponents];
+  double *G = &tm[3*nClusters + 2*nComponents];
+  int kr = 0;
+  for (int k = 1; k < nClusters; k++)
+    if (D[k] > D[kr]) kr = k;
+  for (int n = 0; n < nComponents; n++) {
+    U[n] = 0.0;
+    G[n] = 0.0;
+  }
+  double pdk = 0.0;
+  for (int k = 0; k < nClusters; k++) {
+    double D2 = 2 * D[k] * D[k];
+    double dk = cp[k] - cp[kr];
+    if (k != kr) pdk += P[k] * dk;
+    for (int n = 0; n < nComponents; n++) {
+      double dD_dpca = D2 * (cent[n + k * nComponents + nClusters*nComponents*typei] - pca[n]);
+      G[n] += dD_dpca;
+      if (k != kr) U[n] += dD_dpca * dk;
     }
+  }
+  for (int n = 0; n < nComponents; n++) U[n] = (sumD != 0.0) ? (U[n] - G[n] * pdk) / sumD : 0.0;
+
+  for (int m = 0; m<Mdesc; m++) {
+    double sum = 0.0;
+    for (int n = 0; n < nComponents; n++)
+      sum += U[n] * proj[n + m * nComponents + nComponents*Mdesc*typei];
     cb[m] += sum;
   }
 
@@ -3139,7 +3160,7 @@ void EAPOD::allocate_desc_memory()
   memory->create(forcecoeff, n5, "forcecoeff");
 
   if (eapod) {
-    int neamem = 3*nClusters + nComponents;
+    int neamem = 3*nClusters + 3*nComponents;
     if (localeapod) neamem = 2*nMaxActiveClusters;
     memory->destroy(tmpenvmem);
     memory->create(tmpenvmem, neamem, "tmpenvmem");
@@ -3308,6 +3329,32 @@ inline void EAPOD::cluster_cutoff_poly_sq_train(double u, double &fcut, double &
   dfcut = -30.0 * u2 * omu * omu;
 }
 
+// derivatives of the cluster weights P_k = D_k / sum D with respect to the PCA coordinates:
+// dP_k/dpca_n = (dD_k/dpca_n - P_k G_n) / sum D, G_n = sum_j dD_j/dpca_n.  next to a centroid the weight D_r of
+// the nearest cluster r grows like 1/pc^2 and dD_r/dpca like 1/pc^3, and the expanded form loses all digits of
+// order 1/pc for k = r; there dP_r/dpca_n = (dD_r/dpca_n sum_{j!=r} P_j - P_r sum_{j!=r} dD_j/dpca_n) / sum D,
+// which has no cancelling terms.  dD_dpca and dP_dpca are [n*nk + k], S1 = 1 / sum D
+
+void EAPOD::cluster_weight_derivatives(double *dP_dpca, const double *dD_dpca, const double *P, const double *D,
+                                       double S1, int nk)
+{
+  int kr = 0;
+  for (int k = 1; k < nk; k++)
+    if (D[k] > D[kr]) kr = k;
+  double Qr = 0.0;
+  for (int k = 0; k < nk; k++)
+    if (k != kr) Qr += P[k];
+  for (int n = 0; n < nComponents; n++) {
+    const double *g = &dD_dpca[n * nk];
+    double Gr = 0.0;
+    for (int k = 0; k < nk; k++)
+      if (k != kr) Gr += g[k];
+    const double G = Gr + g[kr];
+    for (int k = 0; k < nk; k++)
+      dP_dpca[k + n * nk] = (k == kr) ? (g[kr] * Qr - P[kr] * Gr) * S1 : (g[k] - P[k] * G) * S1;
+  }
+}
+
 void EAPOD::peratomlocalenvironment_descriptors(double *P, double *dP_dR, double *B, double *dB_dR, double *tmp, int elem, int nNeighbors)
 {
   memset(P, 0, nClusters * sizeof(*P));
@@ -3335,7 +3382,6 @@ void EAPOD::peratomlocalenvironment_descriptors(double *P, double *dP_dR, double
   double *clusterFcut = &tmp[nComponents + nActClsCp];
   double *clusterDFcut = &tmp[nComponents + 2*nActClsCp];
   double *dD_dpca = &tmp[nComponents + 3*nActClsCp];
-  double *dP_dD = &tmp[nComponents + 4*nActClsCp];
   double *dD_dB = &tmp[nComponents + 4*nActClsCp + nMaxActiveClusters*nMaxActiveClusters];
   double *dP_dB = &tmp[nComponents + 4*nActClsCp + nMaxActiveClusters*nMaxActiveClusters + nMaxActiveClusters*Mdesc];
 
@@ -3418,23 +3464,15 @@ void EAPOD::peratomlocalenvironment_descriptors(double *P, double *dP_dR, double
     P[j+ks] = D[j] * S1;
   }
 
-  // calculate dP_dD
-  double S2 = S1 * S1;
-  for (int j = 0; j < kn; j++) {
-    for (int k = 0; k < kn; k++) {
-      dP_dD[k + j * kn] = -D[k] * S2;
-    }
-    dP_dD[j + j * kn] += S1;
-  }
+  // dP/dpca, stored in dD_dB (kn*nComponents <= kn*Mdesc)
+  double *dP_dpca = dD_dB;
+  cluster_weight_derivatives(dP_dpca, dD_dpca, &P[ks], D, S1, kn);
 
-  // calculate dD_dB
+  // calculate dP_dB = dP_dpca * Proj, which are derivatives of probabilities with respect to local descriptors
   char chn = 'N';
   char cht = 'T';
   double alpha = 1.0, beta = 0.0;
-  DGEMM(&chn, &chn, &kn, &Mdesc, &nComponents, &alpha, dD_dpca, &kn, ProjMat, &nComponents, &beta, dD_dB, &kn);
-
-  // calculate dP_dB = dP_dD * dD_dB, which are derivatives of probabilities with respect to local descriptors
-  DGEMM(&chn, &chn, &kn, &Mdesc, &kn, &alpha, dP_dD, &kn, dD_dB, &kn, &beta, dP_dB, &kn);
+  DGEMM(&chn, &chn, &kn, &Mdesc, &nComponents, &alpha, dP_dpca, &kn, ProjMat, &nComponents, &beta, dP_dB, &kn);
 
   // calculate dP_dR = dB_dR * dP_dB , which are derivatives of probabilities with respect to atomic coordinates
   int N = 3*nNeighbors;
@@ -3450,7 +3488,6 @@ void EAPOD::peratomenvironment_descriptors(double *P, double *dP_dR, double *B, 
   double *D = &tmp[nComponents];
   double *dD_dpca = &tmp[nComponents + nClusters];
   double *dD_dB = &tmp[nComponents + nClusters + nClusters*nComponents];
-  double *dP_dD = &tmp[nComponents + nClusters + nClusters*nComponents + nClusters*Mdesc];
   double *dP_dB = &tmp[nComponents + nClusters + nClusters*nComponents + nClusters*Mdesc + nClusters*nClusters];
 
   // calculate principal components
@@ -3484,26 +3521,15 @@ void EAPOD::peratomenvironment_descriptors(double *P, double *dP_dR, double *B, 
     }
   }
 
-  // calculate dD_dB
+  // dP/dpca, stored in dD_dB (nClusters*nComponents <= nClusters*Mdesc)
+  double *dP_dpca = dD_dB;
+  cluster_weight_derivatives(dP_dpca, dD_dpca, P, D, 1.0 / sumD, nClusters);
+
+  // calculate dP_dB = dP_dpca * Proj, which are derivatives of probabilities with respect to local descriptors
   char chn = 'N';
   char cht = 'T';
   double alpha = 1.0, beta = 0.0;
-  DGEMM(&chn, &chn, &nClusters, &Mdesc, &nComponents, &alpha, dD_dpca, &nClusters, ProjMat, &nComponents, &beta, dD_dB, &nClusters);
-
-  // calculate dP_dD
-  double S1 = 1.0 / sumD;
-  double S2 = S1 * S1;
-  for (int k = 0; k < nClusters; k++) {
-    for (int j = 0; j < nClusters; j++) {
-      dP_dD[j + k * nClusters] = -D[j] * S2;
-    }
-  }
-  for (int j = 0; j < nClusters; j++) {
-    dP_dD[j + j * nClusters] += S1;
-  }
-
-  // calculate dP_dB = dP_dD * dD_dB, which are derivatives of probabilities with respect to local descriptors
-  DGEMM(&chn, &chn, &nClusters, &Mdesc, &nClusters, &alpha, dP_dD, &nClusters, dD_dB, &nClusters, &beta, dP_dB, &nClusters);
+  DGEMM(&chn, &chn, &nClusters, &Mdesc, &nComponents, &alpha, dP_dpca, &nClusters, ProjMat, &nComponents, &beta, dP_dB, &nClusters);
 
   // calculate dP_dR = dB_dR * dP_dB , which are derivatives of probabilities with respect to atomic coordinates
   int N = 3*nNeighbors;
