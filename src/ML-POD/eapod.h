@@ -169,7 +169,7 @@ class EAPOD : protected Pointers {
   double *pdd;          // derivative of the multi-environment descriptors with respect to the atomic positions
   double *sumU;         // [Ne*K3*nrbf3]
   double *forcecoeff;   // [Ne*K3*nrbf3]
-  double *tmpenvmem;    // [2*nMaxActiveClusters || 3*nClusters + nComponents]
+  double *tmpenvmem;    // [2*nMaxActiveClusters || 3*nClusters + 3*nComponents]
 
 
 
@@ -297,6 +297,8 @@ class EAPOD : protected Pointers {
   void peratomenvironment_descriptors(double *P, double *dP_dR, double *B, double *dB_dR,
                                       double *tmp, int elem, int nNeighbors);
 
+  void cluster_weight_derivatives(double *dP_dpca, const double *dD_dpca, const double *P, const double *D,
+                                  double S1, int nk);
   void peratomlocalenvironment_descriptors(double *P, double *dP_dR, double *B, double *dB_dR,
                                       double *tmp, int elem, int nNeighbors);
 
