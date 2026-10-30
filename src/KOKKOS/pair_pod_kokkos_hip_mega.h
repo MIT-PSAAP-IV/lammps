@@ -769,6 +769,8 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
       const int kncct = kl + ncct;
       TA sumfDi = 0.0, S = 0.0;
       T Dk[KM], dDk[KM], Pk[KM];
+      T Dmax = T(0);
+      TA Er = TA(0);    // energy of the reference cluster (largest weight)
 #pragma unroll
       for (int k = 0; k < KM; k++) {
         Dk[k] = dDk[k] = Pk[k] = T(0);
@@ -797,24 +799,29 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
           dDk[k] = static_cast<T>(2.0) * pc * invDk * (dfcut - fDk);
           sumfDi += static_cast<TA>(fDk);
           S += static_cast<TA>(dDk[k]);
+          if (fDk > Dmax) {
+            Dmax = fDk;
+            Er = sumE[k];
+          }
         }
       }
       sumfDi = static_cast<TA>(1.0) / sumfDi;
+      // U about the reference cluster, as localenv_wave_kernel (its terms are zero)
       TA eival = static_cast<TA>(a.cefs[nc]);
-      TA Tt = 0.0, A = 0.0;
+      TA gd = 0.0, pd = 0.0;
 #pragma unroll
       for (int k = 0; k < KM; k++)
         if (k < kni) {
           Pk[k] = static_cast<T>(static_cast<TA>(Dk[k]) * sumfDi);
-          const T cpk = static_cast<T>(sumE[k] * sumfDi);
           eival += sumE[k] * static_cast<TA>(Pk[k]);
-          Tt += static_cast<TA>(cpk * Pk[k]);
-          A += static_cast<TA>(cpk * dDk[k]);
+          const TA dk = sumE[k] - Er;
+          gd += static_cast<TA>(dDk[k]) * dk;
+          pd += static_cast<TA>(Pk[k]) * dk;
         }
       if (lane == 0) {
         a.ei[i] = static_cast<T>(eival);
       }
-      const T Ui = static_cast<T>(A - S * Tt);
+      const T Ui = static_cast<T>((gd - S * pd) * sumfDi);
       T cbm[2] = {T(0), T(0)};
 #pragma unroll
       for (int q = 0; q < 2; q++) {
@@ -887,6 +894,8 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
       const T pcaiT = static_cast<T>(pcai);
       const int kncct = kl + nCls * itype;
       TA sumfDi = 0.0, S = 0.0;
+      int kr = 0;    // reference cluster: largest weight
+      T Dmax = T(0);
       for (int k = 0; k < kni; ++k) {
         const int kg = k + kncct;
         const T pc = pcaiT - a.cent[kg];
@@ -903,23 +912,30 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
         ddk_s[k] = dfDkdpc;
         sumfDi += static_cast<TA>(fDk);
         S += static_cast<TA>(dfDkdpc);
+        if (fDk > Dmax) {
+          Dmax = fDk;
+          kr = k;
+        }
       }
       sumfDi = static_cast<TA>(1.0) / sumfDi;
+      // U about the reference cluster, as localenv_atom_split_kernel
+      TA Er = pe_s[kr * LP];
+      for (int q = 1; q < LP; q++) Er += pe_s[kr * LP + q];
       TA eival = static_cast<TA>(a.cefs[nc]);
-      TA Tt = 0.0, A = 0.0;
+      TA gd = 0.0, pd = 0.0;
       for (int k = 0; k < kni; ++k) {
         TA sumE = pe_s[k * LP];
         for (int q = 1; q < LP; q++) sumE += pe_s[k * LP + q];
         const T Pk = static_cast<T>(static_cast<TA>(dk_s[k]) * sumfDi);
-        const T cpk = static_cast<T>(sumE * sumfDi);
         pk_s[k] = Pk;
         eival += sumE * static_cast<TA>(Pk);
-        Tt += static_cast<TA>(cpk * Pk);
-        A += static_cast<TA>(cpk * ddk_s[k]);
+        const TA dk = sumE - Er;    // exactly zero for k = kr
+        gd += static_cast<TA>(ddk_s[k]) * dk;
+        pd += static_cast<TA>(Pk) * dk;
       }
       a.ei[i] = static_cast<T>(eival);
       // U is stored as T in the multi-kernel path
-      uv_s[0] = static_cast<TA>(static_cast<T>(A - S * Tt));
+      uv_s[0] = static_cast<TA>(static_cast<T>((gd - S * pd) * sumfDi));
     }
     __syncthreads();
     // cb(m) = U proj(m) + sum_k cefs(m, k) P_k, overwriting the descriptors
