@@ -3033,26 +3033,26 @@ __global__ void __launch_bounds__(256)
   T base = 0.0;
   for (int k = 0; k < nCls; k++) base += cefs[1 + m + k * nDes + nc] * P[i + Ni * k];
 
-  // environment part
-  const T S1 = 1 / sumD[i];
-  const T S2 = sumD[i] * sumD[i];
+  // environment part: dE/dpca about the cluster of largest weight, as CPU
+  // EAPOD::peratom_environment_descriptors()
+  int kr = 0;
+  for (int k = 1; k < nCls; k++)
+    if (D[i + Ni * k] > D[i + Ni * kr]) kr = k;
+  const T cpr = cp[i + Ni * kr];
+  T pdk = 0.0;
+  for (int k = 0; k < nCls; k++) pdk += P[i + Ni * k] * (cp[i + Ni * k] - cpr);
   T sum = 0.0;
-  for (int j = 0; j < nCls; j++) {
-    T dP_dB = 0.0;
+  for (int n = 0; n < nCom; n++) {
+    T G = 0.0, u = 0.0;
     for (int k = 0; k < nCls; k++) {
-      T dP_dD = -D[i + Ni * j] / S2;
-      if (k == j) dP_dD += S1;
-      T dD_dB = 0.0;
       const T D2 = 2 * D[i + Ni * k] * D[i + Ni * k];
-      for (int n = 0; n < nCom; n++) {
-        const T dD_dpca = D2 * (cent[n + k * nCom + nCls * nCom * typei] - pca[i + Ni * n]);
-        dD_dB += dD_dpca * proj[n + m * nCom + nCom * nDes * typei];
-      }
-      dP_dB += dP_dD * dD_dB;
+      const T dD_dpca = D2 * (cent[n + k * nCom + nCls * nCom * typei] - pca[i + Ni * n]);
+      G += dD_dpca;
+      u += dD_dpca * (cp[i + Ni * k] - cpr);
     }
-    sum += cp[i + Ni * j] * dP_dB;
+    sum += (u - G * pdk) * proj[n + m * nCom + nCom * nDes * typei];
   }
-  cb[i + Ni * m] = base + sum;
+  cb[i + Ni * m] = base + sum / sumD[i];
 }
 
 /* ----------------------------------------------------------------------
@@ -3121,6 +3121,8 @@ __global__ void __launch_bounds__(256)
   const int kncct = kl + nCls * typei;
   const int knc = 1 + nc + kl * nDes;
   TA sumfDi = 0.0, S = 0.0;
+  int kr = 0;    // reference cluster: largest weight
+  T Dmax = 0.0;
   const T pcai = pca[i];
   for (int k = 0; k < kni; ++k) {
     const int kg = k + kncct;
@@ -3139,25 +3141,35 @@ __global__ void __launch_bounds__(256)
     dD_dpca[i + Ni * k] = dfDkdpc;
     sumfDi += static_cast<TA>(fDk);
     S += static_cast<TA>(dfDkdpc);
+    if (fDk > Dmax) {
+      Dmax = fDk;
+      kr = k;
+    }
   }
   sumfDi = static_cast<TA>(1.0) / sumfDi;
 
+  // U = dE/dpca with the energies relative to the reference cluster, as CPU
+  // EAPOD::peratom_local_environment_descriptors() (the terms of k = kr are zero)
+  TA Er = 0.0;
+  for (int m = 0; m < nDes; ++m) Er += static_cast<TA>(cefs[m + knc + kr * nDes] * B[i + Ni * m]);
   TA eival = static_cast<TA>(cefs[nc]);
-  TA Tt = 0.0, A = 0.0;
+  TA ud = 0.0;
   for (int k = 0; k < kni; ++k) {
+    const int idx = i + Ni * k;
+    const T Pk = static_cast<T>(static_cast<TA>(D[idx]) * sumfDi);
+    D[idx] = Pk;
+    if (k == kr) {
+      eival += Er * static_cast<TA>(Pk);
+      continue;
+    }
     const int idc = knc + k * nDes;
     TA sumE = 0.0;
     for (int m = 0; m < nDes; ++m) sumE += static_cast<TA>(cefs[m + idc] * B[i + Ni * m]);
-    const int idx = i + Ni * k;
-    const T Pk = static_cast<T>(static_cast<TA>(D[idx]) * sumfDi);
-    const T cpk = static_cast<T>(sumE * sumfDi);
-    D[idx] = Pk;
     eival += sumE * static_cast<TA>(Pk);
-    Tt += static_cast<TA>(cpk * Pk);
-    A += static_cast<TA>(cpk * dD_dpca[idx]);
+    ud += (static_cast<TA>(dD_dpca[idx]) - S * static_cast<TA>(Pk)) * (sumE - Er);
   }
   ei[i] = static_cast<T>(eival);
-  U[i] = static_cast<T>(A - S * Tt);
+  U[i] = static_cast<T>(ud * sumfDi);
 }
 
 // split versions of the two kernels above: each block handles 64 atoms with
@@ -3246,6 +3258,8 @@ __global__ void __launch_bounds__(256)
 
   const int kncct = kl + nCls * typei;
   TA sumfDi = 0.0, S = 0.0;
+  int kr = 0;    // reference cluster: largest weight
+  T Dmax = 0.0;
   const T pcai = pca[i];
   for (int k = 0; k < kni; ++k) {
     const int kg = k + kncct;
@@ -3263,24 +3277,29 @@ __global__ void __launch_bounds__(256)
     dD_dpca[i + Ni * k] = dfDkdpc;
     sumfDi += static_cast<TA>(fDk);
     S += static_cast<TA>(dfDkdpc);
+    if (fDk > Dmax) {
+      Dmax = fDk;
+      kr = k;
+    }
   }
   sumfDi = static_cast<TA>(1.0) / sumfDi;
 
+  // U about the reference cluster, as localenv_atom_kernel
+  TA Er = part_s[0][kr][la];
+  for (int q = 1; q < LP; q++) Er += part_s[q][kr][la];
   TA eival = static_cast<TA>(cefs[nc]);
-  TA Tt = 0.0, A = 0.0;
+  TA ud = 0.0;
   for (int k = 0; k < kni; ++k) {
     TA sumE = part_s[0][k][la];
     for (int q = 1; q < LP; q++) sumE += part_s[q][k][la];
     const int idx = i + Ni * k;
     const T Pk = static_cast<T>(static_cast<TA>(D[idx]) * sumfDi);
-    const T cpk = static_cast<T>(sumE * sumfDi);
     D[idx] = Pk;
     eival += sumE * static_cast<TA>(Pk);
-    Tt += static_cast<TA>(cpk * Pk);
-    A += static_cast<TA>(cpk * dD_dpca[idx]);
+    ud += (static_cast<TA>(dD_dpca[idx]) - S * static_cast<TA>(Pk)) * (sumE - Er);    // zero for k = kr
   }
   ei[i] = static_cast<T>(eival);
-  U[i] = static_cast<T>(A - S * Tt);
+  U[i] = static_cast<T>(ud * sumfDi);
 }
 
 template <typename T, typename TA>
@@ -3486,6 +3505,8 @@ __global__ void __launch_bounds__(64)
   const int kncct = kl + ncct;
   TA sumfDi = 0.0, S = 0.0;
   T Dk[KM], dDk[KM], Pk[KM];
+  float Dmax = 0.0f;
+  int kr = 0;    // reference cluster (largest weight)
 #pragma unroll
   for (int k = 0; k < KM; k++) {
     Dk[k] = dDk[k] = Pk[k] = T(0);
@@ -3514,24 +3535,32 @@ __global__ void __launch_bounds__(64)
       dDk[k] = static_cast<T>(2.0) * pc * invDk * (dfcut - fDk);
       sumfDi += static_cast<TA>(fDk);
       S += static_cast<TA>(dDk[k]);
+      if (static_cast<float>(fDk) > Dmax) {
+        Dmax = static_cast<float>(fDk);
+        kr = k;
+      }
     }
   }
   sumfDi = static_cast<TA>(1.0) / sumfDi;
+  // U about the reference cluster, as localenv_atom_kernel (its terms are zero); the float
+  // weight and the selection after the loop keep the register count of the Hf instance
   TA eival = static_cast<TA>(cefs[nc]);
-  TA Tt = 0.0, A = 0.0;
+  TA Er = sumE[0];
+#pragma unroll
+  for (int k = 1; k < KM; k++)
+    if (k == kr) Er = sumE[k];
+  TA ud = 0.0;
 #pragma unroll
   for (int k = 0; k < KM; k++)
     if (k < kni) {
       Pk[k] = static_cast<T>(static_cast<TA>(Dk[k]) * sumfDi);
-      const T cpk = static_cast<T>(sumE[k] * sumfDi);
       eival += sumE[k] * static_cast<TA>(Pk[k]);
-      Tt += static_cast<TA>(cpk * Pk[k]);
-      A += static_cast<TA>(cpk * dDk[k]);
+      ud += (static_cast<TA>(dDk[k]) - S * static_cast<TA>(Pk[k])) * (sumE[k] - Er);
     }
   if (lane == 0) ei[i] = static_cast<T>(eival);
 
   // force coefficients of the descriptors, as localenv_cb_kernel
-  const T Ui = static_cast<T>(A - S * Tt);
+  const T Ui = static_cast<T>(ud * sumfDi);
   if (PRE) {
 #pragma unroll
     for (int q = 0; q < 2; q++) {
