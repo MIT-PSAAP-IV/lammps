@@ -55,7 +55,7 @@ FitPOD::datastruct::datastruct() :
   training_calculation = 0;
   test_calculation = 0;
   randomize = 1;
-  precision = 8;
+  precision = 17;
   fraction = 1.0;
 }
 
@@ -183,13 +183,13 @@ void FitPOD::command(int narg, char **arg)
 
         utils::print(fp, "model_coefficients: {} {} {}\n", nCoeffAll, n1, n2);
         for (int count = 0; count < nCoeffAll; count++) {
-          utils::print(fp, "{:<10.{}f}\n", desc.c[count], traindata.precision);
+          utils::print(fp, "{:.{}g}\n", desc.c[count], traindata.precision);
         }
         for (int count = 0; count < n1; count++) {
-          utils::print(fp, "{:<10.{}f}\n", fastpodptr->Proj[count], 14);
+          utils::print(fp, "{:.{}g}\n", fastpodptr->Proj[count], traindata.precision);
         }
         for (int count = 0; count < n2; count++) {
-          utils::print(fp, "{:<10.{}f}\n", fastpodptr->Centroids[count], 14);
+          utils::print(fp, "{:.{}g}\n", fastpodptr->Centroids[count], traindata.precision);
         }
       }
     }
@@ -279,7 +279,7 @@ int FitPOD::read_data_file(double *fitting_weights, std::string &file_format,
                            std::unordered_map<std::string, double> &wf_map,
                            std::unordered_map<std::string, double> &ws_map)
 {
-  int precision = 8;
+  int precision = traindata.precision;
 
   std::string datafilename = data_file;
   SafeFilePtr fpdata;
@@ -2974,16 +2974,16 @@ void FitPOD::savedata2textfile(const std::string &filename, const std::string &t
                                int n, int m, int dim)
 {
   if (comm->me == 0) {
-    int precision = 15;
+    int precision = traindata.precision;
     SafeFilePtr fp = fopen(filename.c_str(), "w");
     if (dim == 1) {
       utils::print(fp, text, n);
-      for (int i = 0; i < n; i++) utils::print(fp, "{:<10.{}f} \n", A[i], precision);
+      for (int i = 0; i < n; i++) utils::print(fp, "{:.{}g} \n", A[i], precision);
     } else if (dim == 2) {
       utils::print(fp, text, n);
       utils::print(fp, "{} \n", m);
       for (int j = 0; j < n; j++) {
-        for (int i = 0; i < m; i++) utils::print(fp, "{:<10.{}f}     ", A[j + i * n], precision);
+        for (int i = 0; i < m; i++) utils::print(fp, "{:.{}g}     ", A[j + i * n], precision);
         utils::print(fp, "   \n");
       }
     }
