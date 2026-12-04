@@ -66,7 +66,7 @@ EAPOD::EAPOD(LAMMPS *_lmp, const std::string &pod_file, const std::string &coeff
   nActiveClusters = 0;
   clusterSearchBox = 0.5*nActiveClusters + 1;
   hat_p = 2;
-  hat_q = 2;
+  hat_q = 2*(hat_p + 1);
   hat_p1 = hat_p - 1;
   hat_q1 = hat_q - 1;
   hat_pq = hat_p*hat_q;
@@ -994,8 +994,8 @@ double EAPOD::peratom_local_environment_descriptors(double *cb, double *bd, doub
     T     += cpk * Pk;
     A     += cpk * dD_dpca[k];
   }
-
   const double U = A - S * T;
+
   for (int m = 0; m < Mdesc; m++) {
     double sum = U * proj[m];
     for (int k = 0; k < kn; k++)
@@ -3452,9 +3452,8 @@ void EAPOD::peratomlocalenvironment_descriptors(double *P, double *dP_dR, double
   // calculate pca descriptors
   for (int k = 0; k < nComponents; k++) {
     double sum = 0.0;
-    for (int m = 0; m < Mdesc; m++) {
+    for (int m = 0; m < Mdesc; m++)
       sum += ProjMat[k + nComponents*m] * B[m];
-    }
     pca[k] = sum;
   }
 
@@ -3502,9 +3501,7 @@ void EAPOD::peratomlocalenvironment_descriptors(double *P, double *dP_dR, double
     D[j] = s2 + 1e-20; // fix for zero distances
   }
 
-  for (int j = 0; j < kn; j++) {
-    D[j] = 1.0 / D[j];
-  }
+  for (int j = 0; j < kn; j++) D[j] = 1.0 / D[j];
 
   // dD/dpca[n] = dfcut/dpca[n] * D_inv  +  fcut * dD_inv/dpca[n]
   for (int j = 0; j < kn; j++) {
@@ -3549,7 +3546,6 @@ void EAPOD::peratomlocalenvironment_descriptors(double *P, double *dP_dR, double
   // calculate dP_dR = dB_dR * dP_dB , which are derivatives of probabilities with respect to atomic coordinates
   int N = 3*nNeighbors;
   DGEMM(&chn, &cht, &N, &kn, &Mdesc, &alpha, dB_dR, &N, dP_dB, &kn, &beta, &dP_dR[N * ks], &N);
-  
 }
 
 void EAPOD::peratomenvironment_descriptors(double *P, double *dP_dR, double *B, double *dB_dR, double *tmp, int elem, int nNeighbors)
