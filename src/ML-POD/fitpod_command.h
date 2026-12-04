@@ -207,6 +207,8 @@ class FitPOD : public Command {
   void training_cluster_calculation(const datastruct &data);
   void training_cluster_support(const datastruct &data);
   void add_cluster_smoothing(double *A, double lambda);
+  void add_cluster_smoothing(double *A, const double *Wall, double lam1, double lam2);
+  void write_cluster_coefficient_slope(const std::string &filename, const double *Wall);
   void environment_pipeline(const datastruct &data, int mode);
 // mode: 0 = env clusters (proj + kmeans),
 //       1 = projection only,

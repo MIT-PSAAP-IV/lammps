@@ -39,6 +39,29 @@ using namespace LAMMPS_NS;
 static constexpr int MAXLINE = 1024;
 static constexpr double SMALL = 1.0e-10;
 
+// isotonic fit: L2 regularization, dmin spacing
+// regression (pool adjacent clusters) of y_k = x_k - k*dmin
+// keeps order and mean
+static void enforce_min_spacing(double *x, int K, double dmin)
+{
+  std::vector<double> val(K);
+  std::vector<int> cnt(K);
+  int nb = 0;
+  for (int k = 0; k < K; k++) {
+    val[nb] = x[k] - k * dmin;
+    cnt[nb] = 1;
+    nb++;
+    while ((nb > 1) && (val[nb - 2] > val[nb - 1])) {
+      val[nb - 2] = (val[nb - 2] * cnt[nb - 2] + val[nb - 1] * cnt[nb - 1]) /
+          (cnt[nb - 2] + cnt[nb - 1]);
+      cnt[nb - 2] += cnt[nb - 1];
+      nb--;
+    }
+  }
+  for (int b = 0, k = 0; b < nb; b++)
+    for (int c = 0; c < cnt[b]; c++, k++) x[k] = val[b] + k * dmin;
+}
+
 FitPOD::datastruct::datastruct() :
     file_format("extxyz"), file_extension("xyz"), filenametag("pod"), group_weight_type("global"),
     lattice(nullptr), energy(nullptr), stress(nullptr), position(nullptr), force(nullptr),
@@ -46,7 +69,8 @@ FitPOD::datastruct::datastruct() :
     fitting_weights{100.0, 1.0, 0.0, 1, 1, 0, 0, 1, 1, 1, 1, 1e-10,
                     /*12 kappa*/ 0.0, /*13 escheme*/ 0.0,
                     /*14 dE*/ 1.0,   /*15 dF*/ 1.0, /*16 Ftol2*/ 1e-8,   /*17 wzero*/ 1e-3,
-                    /*18 cluster smoothing*/ 0.0}
+                    /*18 cluster smoothing*/ 0.0, /*19 curvature penalty*/ 0.0,
+                    /*20 slope penalty*/ 0.0, /*21 min spacing fraction*/ 0.0}
 {
   training = 1;
   normalizeenergy = 1;
@@ -76,7 +100,7 @@ void FitPOD::datastruct::copydatainfo(datastruct &data) const
   data.precision = precision;
   data.training = training;
   data.normalizeenergy = normalizeenergy;
-  for (int i = 0; i < 19; i++) data.fitting_weights[i] = fitting_weights[i];
+  for (int i = 0; i < 24; i++) data.fitting_weights[i] = fitting_weights[i];
   data.we_map = we_map;
   data.wf_map = wf_map;
   data.ws_map = ws_map;
@@ -361,6 +385,15 @@ int FitPOD::read_data_file(double *fitting_weights, std::string &file_format,
       fitting_weights[17] = utils::numeric(FLERR,words[1],false,lmp); // fixed weight for those atoms
     if (keywd == "cluster_smoothing_parameter")
       fitting_weights[18] = utils::numeric(FLERR, words[1], false, lmp);
+    if (keywd == "cluster_curvature_penalty")
+      fitting_weights[19] = utils::numeric(FLERR, words[1], false, lmp);
+    if (keywd == "cluster_slope_penalty")
+      fitting_weights[20] = utils::numeric(FLERR, words[1], false, lmp);
+    if (keywd == "cluster_min_spacing_fraction") {
+      fitting_weights[21] = utils::numeric(FLERR, words[1], false, lmp);
+      if ((fitting_weights[21] < 0.0) || (fitting_weights[21] > 1.0))
+        error->all(FLERR, "cluster_min_spacing_fraction must be between 0 and 1");
+    }
     if (keywd == "precision_for_pod_coefficients")
       precision = utils::inumeric(FLERR, words[1], false, lmp);
     if (keywd == "save_pod_descriptors")
@@ -460,6 +493,9 @@ int FitPOD::read_data_file(double *fitting_weights, std::string &file_format,
     utils::logmesg(lmp, "zero_force_tol: {}\n", fitting_weights[16]);
     utils::logmesg(lmp, "zero_force_weight: {}\n", fitting_weights[17]);
     utils::logmesg(lmp, "cluster_smoothing_parameter: {}\n", fitting_weights[18]);
+    utils::logmesg(lmp, "cluster_curvature_penalty: {}\n", fitting_weights[19]);
+    utils::logmesg(lmp, "cluster_slope_penalty: {}\n", fitting_weights[20]);
+    utils::logmesg(lmp, "cluster_min_spacing_fraction: {}\n", fitting_weights[21]);
     utils::logmesg(lmp, "kmeans_initialization: {}\n", kmeans_init ? "quantile" : "sequential");
     utils::logmesg(lmp, "kmeans_max_iterations: {}\n", kmeans_max_iter);
     utils::logmesg(lmp, "cluster_min_training_configs: {}\n", cluster_min_configs);
@@ -1697,6 +1733,7 @@ void FitPOD::training_cluster_support(const datastruct &data)
   const int nelements = fastpodptr->nelements;
   const int nconfig = (int) data.num_atom.size();
   const int minconf = cluster_min_configs;
+  const double fspace = data.fitting_weights[21];
 
   if (comm->me == 0)
     utils::logmesg(lmp, "**************** Begin Training Cluster Support ****************\n");
@@ -1870,7 +1907,59 @@ void FitPOD::training_cluster_support(const datastruct &data)
         std::sort(centroids, centroids + nClusters);
         nearest();
       }
+
+      // floor on the centroid gaps, applied once after the merge/split loop
+      // re-running collapses the centroids back
+      if ((fspace > 0.0) && (nClusters > 1)) {
+        const std::vector<double> x0(centroids, centroids + nClusters);
+        std::sort(centroids, centroids + nClusters);
+        const double S = centroids[nClusters - 1] - centroids[0];
+        if (S > 0.0) {
+          const double dbar = S / (nClusters - 1);
+          auto gap_ratio = [&](double &rmin, double &rmax) {
+            rmin = rmax = (centroids[1] - centroids[0]) / dbar;
+            for (int k = 1; k < nClusters - 1; k++) {
+              const double r = (centroids[k + 1] - centroids[k]) / dbar;
+              rmin = MIN(rmin, r);
+              rmax = MAX(rmax, r);
+            }
+          };
+          double rmin0, rmax0, rmin1, rmax1;
+          gap_ratio(rmin0, rmax0);
+          enforce_min_spacing(centroids, nClusters, fspace * dbar);
+          gap_ratio(rmin1, rmax1);
+          int moved = 0;
+          for (int k = 0; k < nClusters; k++)
+            if (fabs(centroids[k] - x0[k]) > 1e-12 * S) moved = 1;
+          if (moved) {
+            changed = 1;
+            nearest();
+          }
+          utils::logmesg(lmp,
+                         "element {}: centroid gap / mean gap: min {:.4g} max {:.4g} before, "
+                         "min {:.4g} max {:.4g} after the spacing floor {}\n",
+                         elem + 1, rmin0, rmax0, rmin1, rmax1, fspace);
+        }
+      }
+
       support(assign, &after[nClusters * elem]);
+      if ((fspace > 0.0) && (minconf > 0)) {
+        const int *c = &after[nClusters * elem];
+        int nbelow = 0;
+        for (int k = 0; k < nClusters; k++) {
+          if (c[k] < minconf) {
+            utils::logmesg(lmp, "element {}: cluster {} has {} training configurations\n",
+                           elem + 1, k + 1, c[k]);
+            nbelow++;
+          }
+        }
+        if (nbelow > 0)
+          error->warning(FLERR,
+                         "Element {}: {} clusters have fewer than {} training configurations "
+                         "after the centroid spacing floor; consider a smaller "
+                         "cluster_min_spacing_fraction",
+                         elem + 1, nbelow, minconf);
+      }
       for (int i = 0; i < ntot; i++) atomocc[assign[i] + nClusters * elem]++;
     }
     MPI_Bcast(centroids, nComponents * nClusters, MPI_DOUBLE, 0, world);
@@ -1903,8 +1992,9 @@ void FitPOD::training_cluster_support(const datastruct &data)
 
     // the occupancy file must describe the final centroids
     if (changed) {
-      utils::logmesg(lmp, "cluster centroids changed to meet the minimum training support; "
-                          "cluster occupancy file now counts training atoms\n");
+      utils::logmesg(lmp, "cluster centroids changed to meet the minimum training support "
+                          "or the minimum spacing; cluster occupancy file now counts training "
+                          "atoms\n");
       std::string occname = data.filenametag + "_cluster_occupancy.pod";
       SafeFilePtr fo = fopen(occname.c_str(), "w");
       utils::print(fo, "cluster_occupancy: {} {}\n", nClusters, nelements);
@@ -1942,6 +2032,79 @@ void FitPOD::add_cluster_smoothing(double *A, double lambda)
         A[i + n * j] -= w;
         A[j + n * i] -= w;
       }
+    }
+  }
+}
+
+// roughness penalty on c_m(pc) sampled at the sorted centroids x_k, with spacings d_k and span S:
+//   slope:     lam1 * W_m * S   * sum_k (c_{k+1,m} - c_{k,m})^2 / d_k  ~ lam1 * W_m * S   * int c'^2
+//   curvature: lam2 * W_m * S^3 * sum_k h_k * s_k^2                    ~ lam2 * W_m * S^3 * int c''^2
+// s_k is the second divided difference and h_k = (d_{k-1} + d_k)/2. W_m = sum_k diag(A) for
+// descriptor m before the ridge step, so lam1 and lam2 are dimensionless and independent of K.
+void FitPOD::add_cluster_smoothing(double *A, const double *Wall, double lam1, double lam2)
+{
+  const int K = fastpodptr->nClusters;
+  const int M = fastpodptr->Mdesc;
+  const int nl1 = fastpodptr->nl1;
+  const int nce = fastpodptr->nCoeffPerElement;
+  const size_t n = desc.nCoeffAll;
+
+  std::vector<double> d(K - 1);
+  for (int e = 0; e < fastpodptr->nelements; e++) {
+    const double *x = &fastpodptr->Centroids[K * e];
+    const double S = x[K - 1] - x[0];
+    if (S <= 0.0) continue;
+    for (int k = 0; k < K - 1; k++) d[k] = std::max(x[k + 1] - x[k], 1e-12 * S);
+    const int c0 = nce * e + nl1;
+    for (int m = 0; m < M; m++) {
+      const double W = Wall[M * e + m];
+      auto add = [&](int k0, const double *r, int nr, double w) {    // A += w r r^T
+        for (int a = 0; a < nr; a++) {
+          const size_t i = c0 + m + (k0 + a) * M;
+          for (int b = 0; b < nr; b++) A[i + n * (c0 + m + (k0 + b) * M)] += w * r[a] * r[b];
+        }
+      };
+      if (lam1 > 0.0) {
+        const double r1[2] = {-1.0, 1.0};
+        for (int k = 0; k < K - 1; k++) add(k, r1, 2, lam1 * W * S / d[k]);
+      }
+      if (lam2 > 0.0)
+        for (int k = 1; k < K - 1; k++) {
+          const double h = 0.5 * (d[k - 1] + d[k]);
+          const double r2[3] = {1.0 / (d[k - 1] * h), -(1.0 / d[k - 1] + 1.0 / d[k]) / h,
+                                1.0 / (d[k] * h)};
+          add(k - 1, r2, 3, lam2 * W * S * S * S * h);
+        }
+    }
+  }
+}
+
+// g_k = sqrt(sum_m W_m (c_{k+1,m} - c_{k,m})^2 / sum_m W_m) / d_k: the W-weighted slope of the
+// cluster coefficients between neighboring centroids
+void FitPOD::write_cluster_coefficient_slope(const std::string &filename, const double *Wall)
+{
+  const int K = fastpodptr->nClusters;
+  const int M = fastpodptr->Mdesc;
+  const int nl1 = fastpodptr->nl1;
+  const int nce = fastpodptr->nCoeffPerElement;
+
+  SafeFilePtr fp = fopen(filename.c_str(), "w");
+  utils::print(fp, "# W-weighted slope of the cluster coefficients between centroids k and k+1\n");
+  utils::print(fp, "# element k x_k d_k g_k\n");
+  for (int e = 0; e < fastpodptr->nelements; e++) {
+    const double *x = &fastpodptr->Centroids[K * e];
+    const double *c = &desc.c[nce * e + nl1];
+    double wsum = 0.0;
+    for (int m = 0; m < M; m++) wsum += Wall[M * e + m];
+    for (int k = 0; k < K - 1; k++) {
+      const double dk = x[k + 1] - x[k];
+      double s = 0.0;
+      for (int m = 0; m < M; m++) {
+        const double dc = c[m + (k + 1) * M] - c[m + k * M];
+        s += Wall[M * e + m] * dc * dc;
+      }
+      const double g = ((wsum > 0.0) && (dk > 0.0)) ? sqrt(s / wsum) / dk : 0.0;
+      utils::print(fp, "{} {} {:.14g} {:.14g} {:.14g}\n", e + 1, k + 1, x[k], dk, g);
     }
   }
 }
@@ -2060,6 +2223,23 @@ void FitPOD::least_squares_fit(const datastruct &data)
         desc.A[j+nCoeffAll*i] = a;
       }
 
+    // per-descriptor data scale for the roughness penalty, applied before the ridge step
+    const int K = fastpodptr->nClusters;
+    const int M = fastpodptr->Mdesc;
+    const bool clustered = (K > 1) && (fastpodptr->nComponents == 1);
+    std::vector<double> Wall;
+    if (clustered) {
+      Wall.assign(M * fastpodptr->nelements, 0.0);
+      for (int e = 0; e < fastpodptr->nelements; e++) {
+        const int c0 = fastpodptr->nCoeffPerElement * e + fastpodptr->nl1;
+        for (int m = 0; m < M; m++)
+          for (int k = 0; k < K; k++) {
+            const int i = c0 + m + k * M;
+            Wall[M * e + m] += desc.A[i + nCoeffAll * i];
+          }
+      }
+    }
+
     double regularizing_parameter = data.fitting_weights[11];
 
     for (int i = 0; i < nCoeffAll; i++) {
@@ -2071,14 +2251,38 @@ void FitPOD::least_squares_fit(const datastruct &data)
 
     // couple the coefficients of neighboring clusters along the latent axis
     const double smoothing_parameter = data.fitting_weights[18];
-    if ((smoothing_parameter > 0.0) && (fastpodptr->nClusters > 1) && (fastpodptr->nComponents == 1))
+    if ((smoothing_parameter > 0.0) && clustered)
       add_cluster_smoothing(desc.A, smoothing_parameter);
+
+    // roughness penalty on the cluster coefficients along the latent axis
+    const double lam2 = data.fitting_weights[19];
+    const double lam1 = data.fitting_weights[20];
+    if (((lam2 > 0.0) || (lam1 > 0.0)) && clustered) {
+      // effective smoothing length ell ~ S * lam2^(1/4), reported relative to the spacings
+      if (lam2 > 0.0)
+        for (int e = 0; e < fastpodptr->nelements; e++) {
+          const double *x = &fastpodptr->Centroids[K * e];
+          const double S = x[K - 1] - x[0];
+          double dmin = S;
+          for (int k = 0; k < K - 1; k++) dmin = std::min(dmin, x[k + 1] - x[k]);
+          const double ellS = std::pow(lam2, 0.25);
+          utils::logmesg(lmp,
+                         "element {}: curvature smoothing length {:.6g}, length/min spacing "
+                         "{:.3g}, length/mean spacing {:.3g}\n",
+                         e + 1, ellS * S, (dmin > 0.0) ? ellS * S / dmin : 0.0, ellS * (K - 1));
+        }
+      add_cluster_smoothing(desc.A, Wall.data(), lam1, lam2);
+    }
 
     // solving the linear system A * c = b
     int nrhs = 1, info;
     char chu = 'U';
     DPOSV(&chu, &nCoeffAll, &nrhs, desc.A, &nCoeffAll, desc.c, &nCoeffAll, &info);
     if (info != 0) error->all(FLERR, "DPOSV failed (info={}): not SPD?", info);
+
+    if (clustered)
+      write_cluster_coefficient_slope(data.filenametag + "_cluster_coefficient_slope.pod",
+                                      Wall.data());
   }
 
   MPI_Bcast(desc.c, nCoeffAll, MPI_DOUBLE, 0, world);
