@@ -14,33 +14,19 @@
 #     [ -f ../$b ] || ls ../*/$b 2> /dev/null; done | cut -d/ -f2 | sort -u
 
 set(ALL_PACKAGES
-  ASPHERE
-  CG-SPICA
-  CLASS2
-  COLLOID
   COLVARS
-  DIPOLE
-  DPD-BASIC
-  DPD-REACT
   EXTRA-COMPUTE
   EXTRA-FIX
   EXTRA-MOLECULE
   EXTRA-PAIR
-  GRANULAR
-  INTERLAYER
-  KSPACE
   MANYBODY
   MEAM
+  ML-IAP
   ML-PACE
   ML-POD
   ML-SNAP
-  ML-UF3
-  MOFFF
   MOLECULE
-  PHONON
-  REAXFF
   RIGID
-  SPIN
   YAFF)
 
 foreach(PKG ${ALL_PACKAGES})

@@ -477,6 +477,8 @@ void PairPODKokkos<DeviceType>::copy_from_pod_class(EAPOD *podptr)
   localeapod = podptr->localeapod; // boolean for local ea-pod method
   nActiveClusters = podptr->nActiveClusters; // average number of active clusters
   nMaxActiveClusters = podptr->nMaxActiveClusters; // max number of active clusters
+  clusterCutoffType = podptr->clusterCutoffType;
+  clusterKernelType = podptr->clusterKernelType;
   use_hermite   = podptr->use_hermite;
   nhermite_bins = podptr->nhermite_bins;
   use_bspline   = podptr->use_bspline;
@@ -610,6 +612,11 @@ void PairPODKokkos<DeviceType>::copy_from_pod_class(EAPOD *podptr)
       auto h_rightClusterEdges = Kokkos::create_mirror_view(rightClusterEdges);
       for (int i=0; i<ncce; i++) h_rightClusterEdges[i] = podptr->rightClusterEdges[i];
       Kokkos::deep_copy(rightClusterEdges, h_rightClusterEdges);
+
+      MemKK::realloc_kokkos(clusterKernelPar, "pair_pod:clusterKernelPar", ncce);
+      auto h_clusterKernelPar = Kokkos::create_mirror_view(clusterKernelPar);
+      for (int i=0; i<ncce; i++) h_clusterKernelPar[i] = podptr->clusterKernelPar[i];
+      Kokkos::deep_copy(clusterKernelPar, h_clusterKernelPar);
     }
   }
 
@@ -1915,23 +1922,6 @@ void PairPODKokkos<DeviceType>::cluster_cutoff_poly_sq(const KK_FLOAT pc2, const
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
-KOKKOS_INLINE_FUNCTION
-void PairPODKokkos<DeviceType>::cluster_cutoff_hat(
-    const KK_FLOAT pc2, const KK_FLOAT inv_cut2, KK_FLOAT &fcut, KK_FLOAT &dfcut)
-{
-  const KK_FLOAT y2   = pc2 * inv_cut2;       // (pc/r)^2
-  const KK_FLOAT omy  = 1.0 - y2 * y2;         // 1-(pc/r)^4
-  const KK_FLOAT omy2 = omy * omy;
-
-  fcut = omy2 * omy2; // (1-y^4)^4
-
-  // dfcut := (1/(2pc)) * d(fcut)/dpc
-  dfcut = -8.0 * inv_cut2 * y2 * omy2 * omy;
-}
-
-/* ---------------------------------------------------------------------- */
-
-template<class DeviceType>
 template<int NAC>
 void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors_impl(
     t_pod_1d ei, t_pod_1d cb, t_pod_1d B, int Ni)
@@ -1949,6 +1939,9 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors_impl(
   auto redges   = rightClusterEdges;
   auto invlcut2 = invLeftClusterRcut2;
   auto invrcut2 = invRightClusterRcut2;
+  auto kpar     = clusterKernelPar;
+  const int ctype = clusterCutoffType;
+  const int ktype = clusterKernelType;
 
   Kokkos::parallel_for("MoE_local_env_descriptors",
     Kokkos::RangePolicy<DeviceType>(0, Ni), KOKKOS_LAMBDA(const int i) {
@@ -1962,92 +1955,34 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors_impl(
       for (int m = 0; m < nDes; ++m)
         pcai += proj[ncdt + m] * B[i + Ni * m];
 
-      // 2) Active cluster search
-      // lower_bound on redges[ncct + k], ks in [0, nCls-1]
-      int lo = 0, hi = nCls;
-      while (lo < hi) {
-        const int mid = (lo + hi) >> 1;
-        if (redges[ncct + mid] < pcai) lo = mid + 1;
-        else                           hi = mid;
-      }
-      const int kl = lo;
+      // 2) gate
+      KK_FLOAT P[NAC], dP[NAC];
+      int kl;
+      const int kni = pod_local_gate(pcai, ncct, nCls, NAC, ledges, redges, cent, invlcut2,
+                                     invrcut2, kpar, ctype, ktype, P, dP, kl);
 
-      // upper_bound on ledges[ncct + k], ke in [ks+1, min(ks + nMaxActiveClusters, nCls))
-      hi = kl + NAC;
-      if (hi > nCls) hi = nCls;
-      lo++;
-      while (lo < hi) {
-        const int mid = (lo + hi) >> 1;
-        if (ledges[ncct + mid] <= pcai) lo = mid + 1;
-        else                            hi = mid;
-      }
-      const int kni = lo - kl;
-
-      // 3) Pk, ei, cp, U
-      const int kncct = kl + ncct;
-      const int knc   = 1 + nc + kl*nDes;
-
-      KK_FLOAT P[NAC];
+      // 3) E = c0 + sum_k P_k e_k with e_k = c_k . B, U = dE/dpca = sum_k dP_k e_k
+      const int knc = 1 + nc + kl*nDes;
       KK_ACC_FLOAT E[NAC];
-
       for (int k = 0; k < NAC; ++k) E[k] = 0;
-
       for (int m = 0; m < nDes; ++m) {
         const KK_FLOAT b = B[i + Ni * m];
         for (int k = 0; k < kni; ++k)
           E[k] += cefs[knc + k * nDes + m] * b;
       }
 
-      // S[k]  = fcut[k] / D[k]
-      // sumS  = sum_k S[k]
-      // P[k]  = S[k] / sumS
-      // ET    = sum_k E[k] *  P[k]
-      // A     = sum_k E[k] * dP[k]_dpca
-      // sumdS = sum_k        dP[k]_dpca
-      KK_ACC_FLOAT A = 0, ET = 0;
-      KK_ACC_FLOAT sumS = 0, sumdS = 0;
-      KK_FLOAT fcut, dfcut;
-
+      KK_ACC_FLOAT ET = 0, U = 0;
       for (int k = 0; k < kni; ++k) {
-        const int kg = k + kncct;
-
-        const KK_FLOAT pc        = pcai - cent[kg];
-        const KK_FLOAT inv_cut2 = (pc >= 0.0) ? invrcut2[kg] : invlcut2[kg];
-        const KK_FLOAT pc2 = pc * pc;
-
-        cluster_cutoff_hat(pc2, inv_cut2, fcut, dfcut);
-        //cluster_cutoff_poly_sq(pc2, inv_cut2, fcut, dfcut);
-
-        const KK_FLOAT invDk = 1.0 / (pc2 + 1e-20);
-        const KK_FLOAT fDk   = fcut * invDk;
-        const KK_FLOAT dfDkdpca = 2.0 * pc * invDk * (dfcut - fDk);
-
-        P[k] = fDk;
-
-        ET += E[k] * fDk;
-        A  += E[k] * dfDkdpca;
-
-        sumS  += fDk;
-        sumdS += dfDkdpca;
+        ET += P[k] * E[k];
+        U  += dP[k] * E[k];
       }
-      sumS = 1.0 / sumS;
-
-      ET *= sumS;
-      //KK_FLOAT ei0 = cefs[nc];
       ei[i] = cefs[nc] + ET;
 
-      // U = A - sumdS * ET = (sum_k E[k] * dP[k]_dpca) - (sum_k dP[k]_dpca) * (sum_k E[k] * P[k])
-      const KK_FLOAT U = sumS * (A - sumdS * ET);
-
-      for (int k = 0; k < kni; ++k)
-        P[k] *= sumS;
-
-      // 4) Environment force coefficients, cb
+      // 4) Environment force coefficients, cb = U proj + sum_k P_k c_k
       for (int m = 0; m < nDes; ++m) {
         KK_ACC_FLOAT cbm = U * proj[ncdt + m];
         for (int k = 0; k < kni; ++k)
           cbm += cefs[knc + k*nDes + m] * P[k];
-        
         cb[i + Ni*m] = cbm;
       }
   });

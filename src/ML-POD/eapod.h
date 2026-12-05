@@ -145,18 +145,12 @@ class EAPOD : protected Pointers {
   bool eapod; // flag for EAPOD
   bool localeapod; // flag for Local-EAPOD
   int nClusters;      // number of environment clusters
-  int clusterSearchBox; // Range to search for active clusters around centroids
   int nMaxActiveClusters; // maximum (possible) number of active clusters
   int nComponents;    // number of principal components
   int Mdesc;    // number of base descriptors
   double nActiveClusters; // average number of active clusters
   int nproj;         // number of elements in projection matrix (nComponents * Mdesc * nelements)
   int ncentroids;    // number of centroids (nComponents * nClusters * nelements)
-  int hat_p;   // order of hat basis function (cluster)
-  int hat_q;   // order of hat function (cluster)
-  int hat_p1;  // order-1 of hat basis function (cluster)
-  int hat_q1;  // order-1 of hat function (cluster)
-  int hat_pq;  // hat_p*hat_q
 
   double *Proj;         // PCA Projection matrix
   double *Centroids;    // centroids of the clusters
@@ -164,6 +158,11 @@ class EAPOD : protected Pointers {
   double *invRightClusterRcut2;  // Right-hand side squared cutoff redius for each cluster (nClusters)
   double *leftClusterEdges;   // Left-hand side edge activation position for each cluster (nClusters)
   double *rightClusterEdges;  // Right-hand side edge activation position for each cluster (nClusters)
+  double *clusterKernelPar;   // per cluster: eps^2 in 1/(pc^2 + eps^2), or 1/(2 sigma^2) in exp(-pc^2/(2 sigma^2))
+  double clusterBeta;         // cluster_kernel_softening: eps_k = beta*h_k
+  double clusterAlpha;        // cluster_kernel_width: sigma_k = alpha*sqrt(r_k^- r_k^+)
+  int clusterKernelType;      // cluster_kernel_type: 0 = 1/(pc^2 + eps^2), 1 = Gaussian
+  int clusterCutoffType;      // cluster_cutoff_type: 0 = hat (1-(pc/r)^4)^4, 1 = C-infinity
 
   // ---- active learning: calibrated QBC + per-expert leverage ----
   int uncertaintyflag;
@@ -181,6 +180,7 @@ class EAPOD : protected Pointers {
   double *uq_scratch(int Nj);
   void uq_pca(double *pca, const double *bd, int typei) const;
   int uq_gate(double *P, double *dP, const double *pca, int typei, int &ks);
+  int local_gate(double pca, int typei, double *P, double *dP, int &ks) const;
   int uq_window(int *win, const double *pca, int typei) const;
   void uq_committee(double &sE2, double &sF2, double *bd, double *bdd, int N,
                     const int *win, int typei, double *dc, double *F);
@@ -275,8 +275,6 @@ class EAPOD : protected Pointers {
   static inline void cutoff_hat(double r, double invrmax, double &fcut, double &dfcut);
   static inline void cluster_cutoff_hat(double pc, double inv_rcut2, double &fcut, double &dfcut);
   static inline void cluster_cutoff_poly_sq(double pc, double inv_rcut2, double &fcut, double &dfcut);
-  static inline void cluster_cutoff_hat_train(double u, double &fcut, double &dfcut_du);
-  static inline void cluster_cutoff_poly_sq_train(double u, double &fcut, double &dfcut);
 
   static inline void find_active_clusters(double pca, double* ledges, double* redges,
                                           const int nClusters, const int nMaxActiveClusters,

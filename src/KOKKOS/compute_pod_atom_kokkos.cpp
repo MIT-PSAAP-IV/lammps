@@ -36,17 +36,6 @@ using namespace LAMMPS_NS;
 static constexpr int UQ_MAX_ACT  = 8;   // POD_MAX_ACT_CLS in pair_pod_kokkos.cpp
 static constexpr int UQ_MAX_COMM = 8;   // max committee size m
 
-// cluster hat (p=2,q=4), same as MD; dfcut = (1/(2pc)) dfcut/dpc
-KOKKOS_INLINE_FUNCTION
-static void uq_cluster_hat(const double pc2, const double inv_cut2, double &fcut, double &dfcut)
-{
-  const double y2   = pc2 * inv_cut2;
-  const double omy  = 1.0 - y2 * y2;
-  const double omy2 = omy * omy;
-  fcut  = omy2 * omy2;
-  dfcut = -8.0 * inv_cut2 * y2 * omy2 * omy;
-}
-
 // W = L^{-1}, both row-packed lower triangular (row r at offset r(r+1)/2)
 static void invert_packed_lower(const double *L, double *W, int M)
 {
@@ -284,6 +273,8 @@ void ComputePODAtomKokkos<DeviceType>::uq_gate(int gi1, int Ni)
   auto proj = podkk->Proj;      auto cent = podkk->Centroids;
   auto ledges = podkk->leftClusterEdges;   auto redges = podkk->rightClusterEdges;
   auto invl = podkk->invLeftClusterRcut2;  auto invr = podkk->invRightClusterRcut2;
+  auto kpar = podkk->clusterKernelPar;  const int ctype = podkk->clusterCutoffType;
+  const int ktype = podkk->clusterKernelType;
   auto typeai = podkk->typeai;  auto numij = podkk->numij;  auto ilist = podkk->d_ilist;
   auto l_mask = mask;  auto pod = d_pod;  auto uqref = d_uqref;
   auto U = d_U, P = d_P, sF2 = d_sF2, phi2 = d_phi2;
@@ -303,34 +294,14 @@ void ComputePODAtomKokkos<DeviceType>::uq_gate(int gi1, int Ni)
       double pca = 0.0;
       for (int j = 0; j < M; j++) pca += proj(M*typei + j) * bd(i + Ni*j);
 
-      // gate support (same search as the MD kernel)
-      int lo = 0, hi = K;
-      while (lo < hi) { const int mid = (lo+hi) >> 1; if (redges(ncct+mid) < pca) lo = mid+1; else hi = mid; }
-      const int ks = lo;
-      hi = (ks + NAC < K) ? ks + NAC : K;
-      lo = ks + 1;
-      while (lo < hi) { const int mid = (lo+hi) >> 1; if (ledges(ncct+mid) <= pca) lo = mid+1; else hi = mid; }
-      const int kn = lo - ks;
-
+      // gate (same function as the MD kernel)
       double Pk[UQ_MAX_ACT], dPk[UQ_MAX_ACT];
-      double S = 0.0, dS = 0.0;
-      for (int k = 0; k < kn; k++) {
-        const int kg = ncct + ks + k;
-        const double pc = pca - cent(kg);
-        const double inv_cut2 = (pc >= 0.0) ? invr(kg) : invl(kg);
-        double fcut, dfcut;
-        uq_cluster_hat(pc*pc, inv_cut2, fcut, dfcut);
-        const double invD = 1.0 / (pc*pc + 1e-20);
-        Pk[k]  = fcut * invD;
-        dPk[k] = 2.0 * pc * invD * (dfcut - Pk[k]);
-        S += Pk[k];  dS += dPk[k];
-      }
-      const double invS = 1.0 / S;
+      int ks;
+      const int kn = pod_local_gate(pca, ncct, K, NAC, ledges, redges, cent, invl, invr, kpar, ctype,
+                                    ktype, Pk, dPk, ks);
 
       double Ebar = 0.0, Ui = 0.0;
       for (int k = 0; k < kn; k++) {
-        Pk[k] *= invS;
-        dPk[k] = (dPk[k] - Pk[k]*dS) * invS;
         const int cbase = c0 + (ks + k)*M;
         double e = 0.0;
         for (int j = 0; j < M; j++) e += coef(cbase + j) * bd(i + Ni*j);
@@ -340,7 +311,7 @@ void ComputePODAtomKokkos<DeviceType>::uq_gate(int gi1, int Ni)
       }
 
       // committee window: m nearest sorted centroids, gate independent
-      lo = 0; hi = K;
+      int lo = 0, hi = K;
       while (lo < hi) { const int mid = (lo+hi) >> 1; if (cent(ncct+mid) < pca) lo = mid+1; else hi = mid; }
       int r = lo, l = lo - 1;
       double ew[UQ_MAX_COMM], emean = 0.0;

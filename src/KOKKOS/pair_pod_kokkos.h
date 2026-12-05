@@ -29,6 +29,88 @@ PairStyle(pod/kk/host,PairPODKokkos<LMPHostType>);
 
 namespace LAMMPS_NS {
 
+// gate along the one-dimensional latent axis, shared by pair pod/kk and compute
+// pod/atom/kk; same as EAPOD::local_gate.  P[k] and dP[k] = dP_k/dpca for the active
+// clusters ks..ks+kn-1 (at most nac); returns kn.  ctype 0 = hat, 1 = C-infinity cutoff;
+// ktype 0 = 1/(pc^2 + eps^2), 1 = Gaussian.
+template <class View, typename Real, typename PcaT>
+KOKKOS_INLINE_FUNCTION int pod_local_gate(const PcaT pca, const int ncct, const int K, const int nac,
+                                          const View &ledges, const View &redges, const View &cent,
+                                          const View &invl, const View &invr, const View &kpar,
+                                          const int ctype, const int ktype, Real *P, Real *dP,
+                                          int &ks)
+{
+  int lo = 0, hi = K;
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (redges(ncct + mid) < pca) lo = mid + 1;
+    else hi = mid;
+  }
+  ks = lo;
+  hi = (ks + nac < K) ? ks + nac : K;
+  lo = ks + 1;
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (ledges(ncct + mid) <= pca) lo = mid + 1;
+    else hi = mid;
+  }
+  const int kn = lo - ks;
+
+  KK_ACC_FLOAT S = 0, dS = 0;
+  for (int k = 0; k < kn; k++) {
+    const int kg = ncct + ks + k;
+    const Real pc = pca - cent(kg);
+    const Real inv_cut2 = (pc >= 0.0) ? invr(kg) : invl(kg);
+    const Real pc2 = pc * pc;
+    Real fcut, dfdpc;
+    if (ctype == 1) {    // Psi(1 - |pc|/r), Psi(t) = 1/(1 + exp(1/t - 1/(1-t)))
+      const Real inv_rc = Kokkos::sqrt(inv_cut2);
+      const Real t = 1.0 - Kokkos::fabs(pc) * inv_rc;
+      fcut = (t >= 1.0) ? 1.0 : 0.0;
+      dfdpc = 0.0;
+      if ((t > 0.0) && (t < 1.0)) {
+        const Real a = 1.0 / t - 1.0 / (1.0 - t);
+        if (a <= 80.0) {
+          const Real e = Kokkos::exp(a);
+          const Real opi = 1.0 / (1.0 + e);
+          fcut = opi;
+          const Real dfdt = e * opi * opi * (1.0 / (t * t) + 1.0 / ((1.0 - t) * (1.0 - t)));
+          dfdpc = (pc >= 0.0) ? -inv_rc * dfdt : inv_rc * dfdt;
+        }
+      }
+    } else {             // (1 - (pc/r)^4)^4
+      const Real y2 = pc2 * inv_cut2;
+      const Real omy = 1.0 - y2 * y2;
+      const Real omy2 = omy * omy;
+      fcut = omy2 * omy2;
+      dfdpc = -16.0 * pc * inv_cut2 * y2 * omy2 * omy;
+    }
+    Real g, h;    // kernel g and dg/dpc = -2 pc g h
+    if (ktype == 1) {
+      h = kpar(kg);
+      g = Kokkos::exp(-pc2 * h);
+    } else {
+      g = 1.0 / (pc2 + kpar(kg));
+      h = g;
+    }
+    P[k] = fcut * g;
+    dP[k] = g * (dfdpc - 2.0 * pc * h * fcut);
+    S += P[k];
+    dS += dP[k];
+  }
+  if (kn == 1) {
+    P[0] = 1.0;
+    dP[0] = 0.0;
+    return 1;
+  }
+  const KK_ACC_FLOAT invS = 1.0 / S;
+  for (int k = 0; k < kn; k++) {
+    P[k] *= invS;
+    dP[k] = (dP[k] - P[k] * dS) * invS;
+  }
+  return kn;
+}
+
 template<class DeviceType>
 class PairPODKokkos : public PairPOD {
  public:
@@ -174,6 +256,9 @@ class PairPODKokkos : public PairPOD {
   t_pod_1d invRightClusterRcut2;  // Right-hand side squared cutoff redius for each cluster (nClusters x nelements)
   t_pod_1d leftClusterEdges;   // Left-hand side edge activation position for each cluster (nClusters x nelements)
   t_pod_1d rightClusterEdges;  // Right-hand side edge activation position for each cluster (nClusters x nelements)
+  t_pod_1d clusterKernelPar;   // eps^2 or 1/(2 sigma^2) for each cluster (nClusters x nelements)
+  int clusterCutoffType;       // 0 = hat, 1 = C-infinity
+  int clusterKernelType;       // 0 = 1/(pc^2 + eps^2), 1 = Gaussian
 
   t_pod_1d bd;   // base descriptors ni x Mdesc
   t_pod_1d cb;   // force coefficients for base descriptors ni x Mdesc
@@ -206,10 +291,6 @@ class PairPODKokkos : public PairPOD {
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   static void cluster_cutoff_poly_sq(const KK_FLOAT, const KK_FLOAT, KK_FLOAT &, KK_FLOAT &);
-
-// NOLINTNEXTLINE
-  KOKKOS_INLINE_FUNCTION
-  static void cluster_cutoff_hat(const KK_FLOAT, const KK_FLOAT, KK_FLOAT &, KK_FLOAT &);
 
   KOKKOS_INLINE_FUNCTION
   static void bspline4(const KK_FLOAT t, const KK_FLOAT dscale,
