@@ -1550,6 +1550,8 @@ void FitPOD::environment_pipeline(const datastruct &data, int mode)
       memory->create(fastpodptr->leftClusterEdges, nClusters * nComponents * nelements, "fitpod:leftClusterEdges");
     if (fastpodptr->rightClusterEdges == nullptr)
       memory->create(fastpodptr->rightClusterEdges, nClusters * nComponents * nelements, "fitpod:rightClusterEdges");
+    if (fastpodptr->clusterKernelPar == nullptr)
+      memory->create(fastpodptr->clusterKernelPar, nClusters * nComponents * nelements, "fitpod:clusterKernelPar");
   }
 
   int nAtoms = 0, nTotalAtoms = 0;
