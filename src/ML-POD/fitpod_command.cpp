@@ -183,7 +183,7 @@ void FitPOD::command(int narg, char **arg)
     if (!same_env_and_train_path)
       training_cluster_calculation(traindata);
 
-    if ((fastpodptr->nClusters > 1) && (fastpodptr->nComponents == 1) && 
+    if ((fastpodptr->nClusters > 1) && (fastpodptr->nComponents == 1) &&
         (compute_descriptors == 0) && coeff_file.empty())
       training_cluster_support(traindata);
   }

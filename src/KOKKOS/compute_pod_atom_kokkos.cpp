@@ -523,16 +523,3 @@ template class ComputePODAtomKokkos<LMPDeviceType>;
 template class ComputePODAtomKokkos<LMPHostType>;
 #endif
 }
-
-
-
-
-
-
-
-
-
-
-
-
-

@@ -57,7 +57,7 @@ ComputePODDAtom::ComputePODDAtom(LAMMPS *lmp, int narg, char **arg) :
   size_peratom_cols = 3 * natoms_cols * podptr->Mdesc * podptr->nClusters;
   if (size_peratom_cols > (MAXSMALLINT*1.0))
       error->all(FLERR, "Too many atoms ({}) for compute {}", natoms_cols, style);
-  
+
   peratom_flag = 1;
 }
 
@@ -90,7 +90,7 @@ void ComputePODDAtom::init()
 
   if (modify->get_compute_by_style("pod").size() > 1 && comm->me == 0)
     error->warning(FLERR,"More than one compute pod");
-  
+
   // check for consecutive ID tags:
   // If "delete_atoms" gives: tag - 1 >= natoms, pod[i] writes OOB.
   tagint maxtag_one = 0, maxtag;
