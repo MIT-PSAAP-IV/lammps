@@ -589,39 +589,19 @@ void PairPODKokkos<DeviceType>::copy_from_pod_class(EAPOD *podptr)
     Kokkos::deep_copy(Centroids, h_Centroids);
 
     if (localeapod) {
-      MemKK::realloc_kokkos(invLeftClusterRcut2, "pair_pod:invLeftClusterRcut2", ncce);
-      MemKK::realloc_kokkos(invRightClusterRcut2, "pair_pod:invRightClusterRcut2", ncce);
-      MemKK::realloc_kokkos(leftClusterEdges, "pair_pod:leftClusterEdges", ncce);
-      MemKK::realloc_kokkos(rightClusterEdges, "pair_pod:rightClusterEdges", ncce);
-
-      auto h_invLeftClusterRcut2 = Kokkos::create_mirror_view(invLeftClusterRcut2);
-      for (int i=0; i<ncce; i++) h_invLeftClusterRcut2[i] = podptr->invLeftClusterRcut2[i];
-      Kokkos::deep_copy(invLeftClusterRcut2, h_invLeftClusterRcut2);
-
-      auto h_invRightClusterRcut2 = Kokkos::create_mirror_view(invRightClusterRcut2);
-      for (int i=0; i<ncce; i++) h_invRightClusterRcut2[i] = podptr->invRightClusterRcut2[i];
-      Kokkos::deep_copy(invRightClusterRcut2, h_invRightClusterRcut2);
-
-      auto h_leftClusterEdges = Kokkos::create_mirror_view(leftClusterEdges);
-      for (int i=0; i<ncce; i++) h_leftClusterEdges[i] = podptr->leftClusterEdges[i];
-      Kokkos::deep_copy(leftClusterEdges, h_leftClusterEdges);
-
-      auto h_rightClusterEdges = Kokkos::create_mirror_view(rightClusterEdges);
-      for (int i=0; i<ncce; i++) h_rightClusterEdges[i] = podptr->rightClusterEdges[i];
-      Kokkos::deep_copy(rightClusterEdges, h_rightClusterEdges);
-
-      MemKK::realloc_kokkos(clusterKernelPar, "pair_pod:clusterKernelPar", ncce);
-      auto h_clusterKernelPar = Kokkos::create_mirror_view(clusterKernelPar);
-      for (int i=0; i<ncce; i++) h_clusterKernelPar[i] = podptr->clusterKernelPar[i];
-      Kokkos::deep_copy(clusterKernelPar, h_clusterKernelPar);
+      auto copy_d = [](t_pod_1d &v, const char *name, const double *src, int n) {
+        MemKK::realloc_kokkos(v, name, n);
+        auto h = Kokkos::create_mirror_view(v);
+        for (int q = 0; q < n; q++) h[q] = src[q];
+        Kokkos::deep_copy(v, h);
+      };
+      copy_d(invLeftClusterRcut, "pair_pod:invLeftClusterRcut", podptr->invLeftClusterRcut, ncce);
+      copy_d(invRightClusterRcut, "pair_pod:invRightClusterRcut", podptr->invRightClusterRcut, ncce);
+      copy_d(leftClusterEdges, "pair_pod:leftClusterEdges", podptr->leftClusterEdges, ncce);
+      copy_d(rightClusterEdges, "pair_pod:rightClusterEdges", podptr->rightClusterEdges, ncce);
+      copy_d(clusterKernelPar, "pair_pod:clusterKernelPar", podptr->clusterKernelPar, ncce);
 
       if (gateType == 1) {
-        auto copy_d = [](t_pod_1d &v, const char *name, const double *src, int n) {
-          MemKK::realloc_kokkos(v, name, n);
-          auto h = Kokkos::create_mirror_view(v);
-          for (int q = 0; q < n; q++) h[q] = src[q];
-          Kokkos::deep_copy(v, h);
-        };
         auto copy_i = [](t_pod_1i &v, const char *name, const int *src, int n) {
           MemKK::realloc_kokkos(v, name, n);
           auto h = Kokkos::create_mirror_view(v);
@@ -1941,8 +1921,8 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors_impl(
 
   auto ledges   = leftClusterEdges;
   auto redges   = rightClusterEdges;
-  auto invlcut2 = invLeftClusterRcut2;
-  auto invrcut2 = invRightClusterRcut2;
+  auto invlcut  = invLeftClusterRcut;
+  auto invrcut  = invRightClusterRcut;
   auto kpar     = clusterKernelPar;
   const int ctype = clusterCutoffType;
   const int ktype = clusterKernelType;
@@ -1966,7 +1946,7 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors_impl(
       int kl;
       const int kni = (gtype == 1)
           ? bsg(pcai, typei, P, dP, kl)
-          : pod_local_gate(pcai, ncct, nCls, NAC, ledges, redges, cent, invlcut2, invrcut2, kpar,
+          : pod_local_gate(pcai, ncct, nCls, NAC, ledges, redges, cent, invlcut, invrcut, kpar,
                            ctype, ktype, P, dP, kl);
 
       // 3) E = c0 + sum_k P_k e_k,

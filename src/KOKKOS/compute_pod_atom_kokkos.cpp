@@ -272,7 +272,7 @@ void ComputePODAtomKokkos<DeviceType>::uq_gate(int gi1, int Ni)
   auto bd = podkk->bd;          auto coef = podkk->coefficients;
   auto proj = podkk->Proj;      auto cent = podkk->Centroids;
   auto ledges = podkk->leftClusterEdges;   auto redges = podkk->rightClusterEdges;
-  auto invl = podkk->invLeftClusterRcut2;  auto invr = podkk->invRightClusterRcut2;
+  auto invl = podkk->invLeftClusterRcut;  auto invr = podkk->invRightClusterRcut;
   auto kpar = podkk->clusterKernelPar;  const int ctype = podkk->clusterCutoffType;
   const int ktype = podkk->clusterKernelType;
   const int gtype = podkk->gateType;
@@ -297,7 +297,7 @@ void ComputePODAtomKokkos<DeviceType>::uq_gate(int gi1, int Ni)
       for (int j = 0; j < M; j++) pca += proj(M*typei + j) * bd(i + Ni*j);
 
       // gate (same function as the MD kernel)
-      double Pk[UQ_MAX_ACT], dPk[UQ_MAX_ACT];
+      KK_FLOAT Pk[UQ_MAX_ACT], dPk[UQ_MAX_ACT];
       int ks;
       const int kn = (gtype == 1)
           ? bsg(pca, typei, Pk, dPk, ks)

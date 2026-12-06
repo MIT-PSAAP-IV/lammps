@@ -29,15 +29,43 @@ PairStyle(pod/kk/host,PairPODKokkos<LMPHostType>);
 
 namespace LAMMPS_NS {
 
-// gate along the one-dimensional latent axis, shared by pair pod/kk and compute
-// pod/atom/kk; same as EAPOD::local_gate.  P[k] and dP[k] = dP_k/dpca for the active
-// clusters ks..ks+kn-1 (at most nac); returns kn.  ctype 0 = hat, 1 = C-infinity cutoff;
-// ktype 0 = 1/(pc^2 + eps^2), 1 = Gaussian.
-template <class View, typename Real, typename PcaT>
-KOKKOS_INLINE_FUNCTION int pod_local_gate(const PcaT pca, const int ncct, const int K, const int nac,
+// cluster cutoffs in s = pc/r_k, same as cluster_cutoff_hat/smooth in eapod.cpp:
+// f and df/ds, with f = 1 at s = 0 and f = 0 at |s| = 1
+KOKKOS_INLINE_FUNCTION void pod_cluster_cutoff_hat(const KK_FLOAT s, KK_FLOAT &f, KK_FLOAT &dfds)
+{
+  const KK_FLOAT y = s * s;
+  const KK_FLOAT omy = 1.0 - y * y;
+  const KK_FLOAT omy2 = omy * omy;
+  const KK_FLOAT omy5 = omy2 * omy2 * omy;
+  f = omy5 * omy;
+  dfds = -24.0 * s * y * omy5;
+}
+
+KOKKOS_INLINE_FUNCTION void pod_cluster_cutoff_smooth(const KK_FLOAT s, KK_FLOAT &f, KK_FLOAT &dfds)
+{
+  const KK_FLOAT as = Kokkos::fabs(s);
+  f = (as == 0.0) ? 1.0 : 0.0;
+  dfds = 0.0;
+  if ((as == 0.0) || (as >= 1.0)) return;
+  const KK_FLOAT r = 1.0 / (as * (1.0 - as));
+  const KK_FLOAT it = as * r;            // 1/t
+  const KK_FLOAT is = (1.0 - as) * r;    // 1/(1-t)
+  const KK_FLOAT a = it - is;
+  if (a > 80.0) return;
+  f = 1.0 / (1.0 + Kokkos::exp(a));
+  const KK_FLOAT dfdt = f * (1.0 - f) * (it * it + is * is);
+  dfds = (s > 0.0) ? -dfdt : dfdt;
+}
+
+// gate along the one-dimensional latent axis, shared by pair pod/kk and compute pod/atom/kk
+// same as EAPOD::local_gate
+// P[k] and dP[k] = dP_k/dpca for the active clusters ks..ks+kn-1 (at most nac)
+// ctype 0 = hat, 1 = C-infinity cutoff; ktype 0 = 1/(pc^2 + eps^2), 1 = Gaussian.
+template <class View>
+KOKKOS_INLINE_FUNCTION int pod_local_gate(const KK_ACC_FLOAT pca, const int ncct, const int K, const int nac,
                                           const View &ledges, const View &redges, const View &cent,
                                           const View &invl, const View &invr, const View &kpar,
-                                          const int ctype, const int ktype, Real *P, Real *dP,
+                                          const int ctype, const int ktype, KK_FLOAT *P, KK_FLOAT *dP,
                                           int &ks)
 {
   int lo = 0, hi = K;
@@ -55,38 +83,22 @@ KOKKOS_INLINE_FUNCTION int pod_local_gate(const PcaT pca, const int ncct, const 
     else hi = mid;
   }
   const int kn = lo - ks;
+  if (kn == 1) {
+    P[0] = 1.0;
+    dP[0] = 0.0;
+    return 1;
+  }
 
   KK_ACC_FLOAT S = 0, dS = 0;
   for (int k = 0; k < kn; k++) {
     const int kg = ncct + ks + k;
-    const Real pc = pca - cent(kg);
-    const Real inv_cut2 = (pc >= 0.0) ? invr(kg) : invl(kg);
-    const Real pc2 = pc * pc;
-    Real fcut, dfdpc;
-    if (ctype == 1) {    // Psi(1 - |pc|/r), Psi(t) = 1/(1 + exp(1/t - 1/(1-t)))
-      const Real inv_rc = Kokkos::sqrt(inv_cut2);
-      const Real t = 1.0 - Kokkos::fabs(pc) * inv_rc;
-      fcut = (t >= 1.0) ? 1.0 : 0.0;
-      dfdpc = 0.0;
-      if ((t > 0.0) && (t < 1.0)) {
-        const Real a = 1.0 / t - 1.0 / (1.0 - t);
-        if (a <= 80.0) {
-          const Real e = Kokkos::exp(a);
-          const Real opi = 1.0 / (1.0 + e);
-          fcut = opi;
-          const Real dfdt = e * opi * opi * (1.0 / (t * t) + 1.0 / ((1.0 - t) * (1.0 - t)));
-          dfdpc = (pc >= 0.0) ? -inv_rc * dfdt : inv_rc * dfdt;
-        }
-      }
-    } else {  // (1 - (pc/r)^4)^6, same as EAPOD::cluster_cutoff_hat with p = 2, q=2(p+1)=6
-      const Real y2 = pc2 * inv_cut2;
-      const Real omy = 1.0 - y2 * y2;
-      const Real omy2 = omy * omy;
-      const Real omy5 = omy2 * omy2 * omy;
-      fcut = omy5 * omy;
-      dfdpc = -24.0 * pc * inv_cut2 * y2 * omy5;
-    }
-    Real g, h;    // kernel g and dg/dpc = -2 pc g h
+    const KK_ACC_FLOAT pc = pca - cent(kg);
+    const KK_FLOAT pc2 = pc * pc;
+    const KK_FLOAT inv_rc = (pc >= 0.0) ? invr(kg) : invl(kg);
+    KK_FLOAT fcut, dfds;
+    if (ctype == 1) pod_cluster_cutoff_smooth(pc * inv_rc, fcut, dfds);
+    else pod_cluster_cutoff_hat(pc * inv_rc, fcut, dfds);
+    KK_FLOAT g, h;    // kernel g and dg/dpc = -2 pc g h
     if (ktype == 1) {
       h = kpar(kg);
       g = Kokkos::exp(-pc2 * h);
@@ -95,14 +107,9 @@ KOKKOS_INLINE_FUNCTION int pod_local_gate(const PcaT pca, const int ncct, const 
       h = g;
     }
     P[k] = fcut * g;
-    dP[k] = g * (dfdpc - 2.0 * pc * h * fcut);
+    dP[k] = g * (dfds * inv_rc - 2.0 * pc * h * fcut);
     S += P[k];
     dS += dP[k];
-  }
-  if (kn == 1) {
-    P[0] = 1.0;
-    dP[0] = 0.0;
-    return 1;
   }
   const KK_ACC_FLOAT invS = 1.0 / S;
   for (int k = 0; k < kn; k++) {
@@ -119,8 +126,7 @@ template <class View, class IView> struct PodBsplineGate {
   IView ncell, tab;
   int K, ncellmax;
 
-  template <typename Real, typename PcaT>
-  KOKKOS_INLINE_FUNCTION int operator()(const PcaT pca, const int typei, Real *P, Real *dP,
+  KOKKOS_INLINE_FUNCTION int operator()(const KK_ACC_FLOAT pca, const int typei, KK_FLOAT *P, KK_FLOAT *dP,
                                         int &ks) const
   {
     const int xo = (K + 2) * typei;
@@ -138,8 +144,8 @@ template <class View, class IView> struct PodBsplineGate {
 
     const int i = ii - 1;
     const int io = (K + 1) * typei + ii;
-    const Real ih = invh(io);
-    const Real u = (pca - x(xo + ii)) * ih;
+    const KK_FLOAT ih = invh(io);
+    const KK_FLOAT u = (pca - x(xo + ii)) * ih;
     ks = (i - 1 > 0) ? i - 1 : 0;
     const int kn = ((i + 2 < K - 1) ? i + 2 : K - 1) - ks + 1;
     for (int k = 0; k < kn; k++) P[k] = dP[k] = 0.0;
@@ -290,8 +296,8 @@ class PairPODKokkos : public PairPOD {
   t_pod_1d forcecoeff; // force coefficients ni x K3 x nrbfmax x nelements
   t_pod_1d Proj; // PCA Projection matrix
   t_pod_1d Centroids; // centroids of the clusters
-  t_pod_1d invLeftClusterRcut2; // // Left-hand side squared cutoff redius for each cluster (nClusters x nelements)
-  t_pod_1d invRightClusterRcut2;  // Right-hand side squared cutoff redius for each cluster (nClusters x nelements)
+  t_pod_1d invLeftClusterRcut;   // inverse left-hand side cutoff radius for each cluster (nClusters x nelements)
+  t_pod_1d invRightClusterRcut;  // inverse right-hand side cutoff radius for each cluster (nClusters x nelements)
   t_pod_1d leftClusterEdges;   // Left-hand side edge activation position for each cluster (nClusters x nelements)
   t_pod_1d rightClusterEdges;  // Right-hand side edge activation position for each cluster (nClusters x nelements)
   t_pod_1d clusterKernelPar;   // eps^2 or 1/(2 sigma^2) for each cluster (nClusters x nelements)
@@ -344,7 +350,7 @@ class PairPODKokkos : public PairPOD {
   void NeighborList(t_pod_1d l_rr, t_pod_1d l_rhat, t_pod_1i l_numij, t_pod_1i l_typeai,
     t_pod_1i l_idxi, t_pod_1i l_ai, t_pod_1i l_aj, t_pod_1i l_ti, t_pod_1i l_tj,
     int gi1, int Ni, int Nij);
-  
+
   void radialbasis(
     t_pod_1d rbft, t_pod_1d drbft,
     t_pod_1d rr, t_pod_2d l_rin, t_pod_2d l_invrdiff,
