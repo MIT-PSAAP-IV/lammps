@@ -29,6 +29,153 @@ PairStyle(pod/kk/host,PairPODKokkos<LMPHostType>);
 
 namespace LAMMPS_NS {
 
+// cluster cutoffs in s = pc/r_k, same as cluster_cutoff_hat/smooth in eapod.cpp:
+// f and df/ds, with f = 1 at s = 0 and f = 0 at |s| = 1
+KOKKOS_INLINE_FUNCTION void pod_cluster_cutoff_hat(const KK_FLOAT s, KK_FLOAT &f, KK_FLOAT &dfds)
+{
+  const KK_FLOAT y = s * s;
+  const KK_FLOAT omy = static_cast<KK_FLOAT>(1.0) - y * y;
+  const KK_FLOAT omy2 = omy * omy;
+  const KK_FLOAT omy5 = omy2 * omy2 * omy;
+  f = omy5 * omy;
+  dfds = static_cast<KK_FLOAT>(-24.0) * s * y * omy5;
+}
+
+KOKKOS_INLINE_FUNCTION void pod_cluster_cutoff_smooth(const KK_FLOAT s, KK_FLOAT &f, KK_FLOAT &dfds)
+{
+  const KK_FLOAT one = 1.0;
+  const KK_FLOAT as = Kokkos::fabs(s);
+  f = (as == static_cast<KK_FLOAT>(0.0)) ? one : static_cast<KK_FLOAT>(0.0);
+  dfds = 0.0;
+  if ((as == static_cast<KK_FLOAT>(0.0)) || (as >= one)) return;
+  const KK_FLOAT r = one / (as * (one - as));
+  const KK_FLOAT it = as * r;            // 1/t
+  const KK_FLOAT is = (one - as) * r;    // 1/(1-t)
+  const KK_FLOAT a = it - is;
+  if (a > static_cast<KK_FLOAT>(80.0)) return;
+  f = one / (one + Kokkos::exp(a));
+  const KK_FLOAT dfdt = f * (one - f) * (it * it + is * is);
+  dfds = (s > static_cast<KK_FLOAT>(0.0)) ? -dfdt : dfdt;
+}
+
+// gate along the one-dimensional latent axis, shared by pair pod/kk and compute pod/atom/kk
+// same as EAPOD::local_gate
+// P[k] and dP[k] = dP_k/dpca for the active clusters ks..ks+kn-1 (at most nac)
+// ctype 0 = hat, 1 = C-infinity cutoff; ktype 0 = 1/(pc^2 + eps^2), 1 = Gaussian.
+// the row of the cluster r of largest weight is dP_r = (w'_r Q_r - P_r S'_r) / S with
+// Q_r = sum_{k!=r} P_k and S'_r = sum_{k!=r} w'_k, without the terms of order 1/pc^3 that
+// cancel in w'_r - P_r S' next to a centroid (see EAPOD::local_gate)
+template <class View>
+KOKKOS_INLINE_FUNCTION int pod_local_gate(const KK_ACC_FLOAT pca, const int ncct, const int K, const int nac,
+                                          const View &ledges, const View &redges, const View &cent,
+                                          const View &invl, const View &invr, const View &kpar,
+                                          const int ctype, const int ktype, KK_FLOAT *P, KK_FLOAT *dP,
+                                          int &ks)
+{
+  int lo = 0, hi = K;
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (static_cast<KK_ACC_FLOAT>(redges(ncct + mid)) < pca) lo = mid + 1;
+    else hi = mid;
+  }
+  ks = lo;
+  hi = (ks + nac < K) ? ks + nac : K;
+  lo = ks + 1;
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (static_cast<KK_ACC_FLOAT>(ledges(ncct + mid)) <= pca) lo = mid + 1;
+    else hi = mid;
+  }
+  const int kn = lo - ks;
+  if (kn == 1) {
+    P[0] = 1.0;
+    dP[0] = 0.0;
+    return 1;
+  }
+
+  KK_ACC_FLOAT S = 0, dS = 0;
+  int kr = 0;
+  for (int k = 0; k < kn; k++) {
+    const int kg = ncct + ks + k;
+    const KK_FLOAT pc = static_cast<KK_FLOAT>(pca - static_cast<KK_ACC_FLOAT>(cent(kg)));
+    const KK_FLOAT pc2 = pc * pc;
+    const KK_FLOAT inv_rc = (pc >= static_cast<KK_FLOAT>(0.0)) ? invr(kg) : invl(kg);
+    KK_FLOAT fcut, dfds;
+    if (ctype == 1) pod_cluster_cutoff_smooth(pc * inv_rc, fcut, dfds);
+    else pod_cluster_cutoff_hat(pc * inv_rc, fcut, dfds);
+    KK_FLOAT g, h;    // kernel g and dg/dpc = -2 pc g h
+    if (ktype == 1) {
+      h = kpar(kg);
+      g = Kokkos::exp(-pc2 * h);
+    } else {
+      g = static_cast<KK_FLOAT>(1.0) / (pc2 + kpar(kg));
+      h = g;
+    }
+    P[k] = fcut * g;
+    dP[k] = g * (dfds * inv_rc - static_cast<KK_FLOAT>(2.0) * pc * h * fcut);
+    S += static_cast<KK_ACC_FLOAT>(P[k]);
+    dS += static_cast<KK_ACC_FLOAT>(dP[k]);
+    if (P[k] > P[kr]) kr = k;
+  }
+  const KK_ACC_FLOAT invS = static_cast<KK_ACC_FLOAT>(1.0) / S;
+  KK_ACC_FLOAT Qr = 0, dSr = 0;
+  for (int k = 0; k < kn; k++) {
+    P[k] = static_cast<KK_FLOAT>(static_cast<KK_ACC_FLOAT>(P[k]) * invS);
+    if (k != kr) {
+      Qr += static_cast<KK_ACC_FLOAT>(P[k]);
+      dSr += static_cast<KK_ACC_FLOAT>(dP[k]);
+    }
+  }
+  for (int k = 0; k < kn; k++) {
+    const KK_ACC_FLOAT Pk = static_cast<KK_ACC_FLOAT>(P[k]), dPk = static_cast<KK_ACC_FLOAT>(dP[k]);
+    dP[k] = static_cast<KK_FLOAT>(((k == kr) ? (dPk * Qr - Pk * dSr) : (dPk - Pk * dS)) * invS);
+  }
+  return kn;
+}
+
+// cubic B-spline gate, same as EAPOD::bspline_gate; the tables are built by
+// EAPOD::build_bspline_gate.  Returns kn <= 4.
+template <class View, class IView> struct PodBsplineGate {
+  View x, invh, coef, invd;
+  IView ncell, tab;
+  int K, ncellmax;
+
+  KOKKOS_INLINE_FUNCTION int operator()(const KK_ACC_FLOAT pca, const int typei, KK_FLOAT *P, KK_FLOAT *dP,
+                                        int &ks) const
+  {
+    const int xo = (K + 2) * typei;
+    const KK_ACC_FLOAT x0 = static_cast<KK_ACC_FLOAT>(x(xo));
+    if ((pca < x0) || (pca >= static_cast<KK_ACC_FLOAT>(x(xo + K + 1)))) {
+      ks = (pca < x0) ? 0 : K - 1;
+      P[0] = 1.0;
+      dP[0] = 0.0;
+      return 1;
+    }
+    const int nc = ncell(typei);
+    int c = static_cast<int>((pca - x0) * static_cast<KK_ACC_FLOAT>(invd(typei)));
+    c = (c < 0) ? 0 : ((c > nc - 1) ? nc - 1 : c);
+    int ii = tab(ncellmax * typei + c);
+    while ((ii < K) && (pca >= static_cast<KK_ACC_FLOAT>(x(xo + ii + 1)))) ii++;
+
+    const int i = ii - 1;
+    const int io = (K + 1) * typei + ii;
+    const KK_FLOAT ih = invh(io);
+    const KK_FLOAT u = static_cast<KK_FLOAT>(pca - static_cast<KK_ACC_FLOAT>(x(xo + ii))) * ih;
+    ks = (i - 1 > 0) ? i - 1 : 0;
+    const int kn = ((i + 2 < K - 1) ? i + 2 : K - 1) - ks + 1;
+    for (int k = 0; k < kn; k++) P[k] = dP[k] = 0.0;
+    for (int b = 0; b < 4; b++) {
+      const int a = 16 * io + 4 * b;
+      int k = i - 1 + b;
+      k = ((k < 0) ? 0 : ((k > K - 1) ? K - 1 : k)) - ks;
+      P[k] += coef(a) + u * (coef(a + 1) + u * (coef(a + 2) + u * coef(a + 3)));
+      dP[k] += (coef(a + 1) + u * (static_cast<KK_FLOAT>(2.0) * coef(a + 2) +
+                                   static_cast<KK_FLOAT>(3.0) * u * coef(a + 3))) * ih;
+    }
+    return kn;
+  }
+};
+
 template<class DeviceType>
 class PairPODKokkos : public PairPOD {
  public:
@@ -67,8 +214,8 @@ class PairPODKokkos : public PairPOD {
   typedef Kokkos::View<KK_FLOAT**, DeviceType> t_fparams;
   t_fparams d_cutsq, d_scale;
   typename AT::t_int_1d d_map;
-  typename AT::t_int_1d d_ks;
-  typename AT::t_int_1d d_kn;
+  typename AT::t_int_1d d_ks;    // first active cluster of each atom (native local EA-POD)
+  typename AT::t_int_1d d_kn;    // number of active clusters of each atom
 
   friend void pair_virial_fdotr_compute<PairPODKokkos>(PairPODKokkos*);
 
@@ -178,11 +325,6 @@ class PairPODKokkos : public PairPOD {
   KK_FLOAT nActiveClusters; // average number of active clusters
   int nMaxActiveClusters; // maximum (possible) number of active clusters
 
-  int hat_p;   // order of hat basis function
-  int hat_q;   // order of hat function
-  int hat_q1;   // order of hat function
-  int hat_pq;    // hat_p * hat_q
-
   bool use_hermite;
   int nhermite_bins;
   t_pod_1d hermite_r0, hermite_invdr, rbf_hermite_coeffs;
@@ -201,7 +343,7 @@ class PairPODKokkos : public PairPOD {
 
   t_pod_1d rr;          // r = norm(rj - ri) for all pairs (I,J)
   t_pod_1d rhat;        // (rj - ri)/r for all pairs (I, J), SoA: rhat(n + Nij*d), d = 0,1,2
-  t_pod_1d fij;         // force for all pairs (I, J) only allocated if POD_FUSE_FORCE_TALLY == false
+  t_pod_1d fij;         // force for all pairs (I, J), only allocated for the native HIP kernels
 
   t_pod_1d ei;          // energy for each atom I
   t_pod_1i typeai;      // types of atoms I only
@@ -215,7 +357,7 @@ class PairPODKokkos : public PairPOD {
   t_pod_1d bessel_neg_alpha;
   t_pod_1d bessel_pi_inv_t1;
   t_pod_1d bessel_dx_factor;
-  t_pod_1d Phi;  // eigenvectors matrix ns x ns
+  t_pod_1d Phi;  // eigenvector matrices, nelements*nelements * ns*ns
   t_pod_1d rbf;   // many-body radial basis functions   nij x nrbfmax
   t_pod_1d drbf;  // dR/dr / r of the above             nij x nrbfmax
   t_pod_1d rbf2;  // two-body radial basis: alias of rbf, or 4 B-spline
@@ -226,10 +368,15 @@ class PairPODKokkos : public PairPOD {
   t_pod_1d forcecoeff; // force coefficients ni x K3 x nrbfmax x nelements
   t_pod_1d Proj; // PCA Projection matrix
   t_pod_1d Centroids; // centroids of the clusters
-  t_pod_1d invLeftClusterRcut2; // // Left-hand side squared cutoff redius for each cluster (nClusters x nelements)
-  t_pod_1d invRightClusterRcut2;  // Right-hand side squared cutoff redius for each cluster (nClusters x nelements)
+  t_pod_1d invLeftClusterRcut;   // inverse left-hand side cutoff radius for each cluster (nClusters x nelements)
+  t_pod_1d invRightClusterRcut;  // inverse right-hand side cutoff radius for each cluster (nClusters x nelements)
   t_pod_1d leftClusterEdges;   // Left-hand side edge activation position for each cluster (nClusters x nelements)
   t_pod_1d rightClusterEdges;  // Right-hand side edge activation position for each cluster (nClusters x nelements)
+  t_pod_1d clusterKernelPar;   // eps^2 or 1/(2 sigma^2) for each cluster (nClusters x nelements)
+  int clusterCutoffType;       // 0 = hat, 1 = C-infinity
+  int clusterKernelType;       // 0 = 1/(pc^2 + eps^2), 1 = Gaussian
+  int gateType;                // 0 = cutoff x kernel, 1 = cubic B-spline
+  PodBsplineGate<t_pod_1d, t_pod_1i> bsgate;
 
   t_pod_1d bd;   // base descriptors ni x Mdesc
   t_pod_1d cb;   // force coefficients for base descriptors ni x Mdesc
@@ -263,14 +410,6 @@ class PairPODKokkos : public PairPOD {
   KOKKOS_INLINE_FUNCTION
   static void cutoff_exp(const KK_FLOAT, const KK_FLOAT, const KK_FLOAT, KK_FLOAT &, KK_FLOAT &);
 
-// NOLINTNEXTLINE
-  KOKKOS_INLINE_FUNCTION
-  static void cluster_cutoff_poly_sq(const KK_FLOAT, const KK_FLOAT, KK_FLOAT &, KK_FLOAT &);
-
-// NOLINTNEXTLINE
-  KOKKOS_INLINE_FUNCTION
-  static void cluster_cutoff_hat(const KK_FLOAT, const KK_FLOAT, KK_FLOAT &, KK_FLOAT &);
-
   KOKKOS_INLINE_FUNCTION
   static void bspline4(const KK_FLOAT t, const KK_FLOAT dscale,
                        KK_FLOAT &B0,  KK_FLOAT &B1,  KK_FLOAT &B2,  KK_FLOAT &B3,
@@ -300,7 +439,9 @@ class PairPODKokkos : public PairPOD {
     int l_nelements, int l_besseldegree, int l_inversedegree, int l_nbesselpars, int Nij);
 
   void radialPhi(t_pod_1d rbft, t_pod_1d drbft, t_pod_1d Phi,
-                 t_pod_1d rbf, t_pod_1d drbf, int Nij, int ns, int nrbfmax);
+                 t_pod_1d rbf, t_pod_1d drbf,
+                 t_pod_1i ti, t_pod_1i tj,
+                 int nelements, int Nij, int ns, int nrbfmax);
 
   void radialbasis_hermite(t_pod_1d rbf, t_pod_1d drbf, t_pod_1d rr, t_pod_1i ti, t_pod_1i tj, int N);
   void ensure_rbf(int N);
@@ -333,12 +474,17 @@ class PairPODKokkos : public PairPOD {
   void blockatom_base_descriptors(t_pod_1d bd, int Ni, int Nij);
   void base_descriptors34(t_pod_1d d3, t_pod_1d d4, int Ni, int Nij);
   bool lenv_wave_ok(int Nij) const;
+  bool lenv_native_ok() const;
   void cb_strided(int Ni);
   void desc_layout(int Nij);
   bool hf_sizes(int Nij) const;
   void blockatom_base_coefficients(t_pod_1d ei, t_pod_1d cb, t_pod_1d B, int Ni);
   void blockatom_environment_descriptors(t_pod_1d ei, t_pod_1d cb, t_pod_1d B, int Ni);
+
   void blockatom_local_environment_descriptors(t_pod_1d ei, t_pod_1d cb, t_pod_1d B, int Ni);
+
+  template<int NAC>
+  void blockatom_local_environment_descriptors_impl(t_pod_1d ei, t_pod_1d cb, t_pod_1d B, int Ni);
 
   void twobody_forces(t_pod_1d fij, t_pod_1d cb2, t_pod_1d l_drbf2, t_pod_1d l_rhat, t_pod_1d l_rr,
                       t_pod_1i l_idxi, t_pod_1i l_tj, int l_nrbf2, const int Ni, const int Nij);
@@ -350,12 +496,13 @@ class PairPODKokkos : public PairPOD {
     t_pod_1i l_pb4, t_pod_1i l_pc4, int l_nelements, int l_nrbf3, int l_nrbf4, int l_nabf4, int l_K3, int l_Q4, int Ni);
 
   // Fused pair forces + force tally + global/per-atom virial
-  void allbody_forces(t_pod_1d l_fij, t_pod_1d l_cb2, int Ni, int Nij);
+  void allbody_forces(t_pod_1d l_cb2, int Ni, int Nij);
 
-  template<bool BSPLINE, bool VGLOBAL, int NR, int MD>
-  void allbody_forces_impl(t_pod_1d l_fij, t_pod_1d l_cb2, int Ni, int Nij);
+  template<int NR, int MD>
+  void allbody_forces_impl(t_pod_1d l_cb2, int Ni, int Nij);
 
   void blockatom_energyforce(t_pod_1d l_ei, t_pod_1d l_fij, int Ni, int Nij);
+
   void tallyenergy(t_pod_1d l_ei, int istart, int Ni);
   void tallyforce(t_pod_1d l_fij, t_pod_1i l_ai, t_pod_1i l_aj, int Nij);
   void tallystress(t_pod_1d l_fij, t_pod_1d l_rr, t_pod_1d l_rhat, t_pod_1i l_ai, t_pod_1i l_aj, int Nij);

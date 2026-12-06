@@ -23,6 +23,8 @@
 #define DGETRI dgetri_
 #define DSYEV dsyev_
 #define DPOSV dposv_
+#define DPOTRF dpotrf_
+#define DSYRK dsyrk_
 
 extern "C" {
 double DDOT(int *, double *, int *, double *, int *);
@@ -34,6 +36,8 @@ void DGETRF(int *, int *, double *, int *, int *, int *);
 void DGETRI(int *, double *, int *, int *, double *, int *, int *);
 void DSYEV(char *, char *, int *, double *, int *, double *, double *, int *, int *);
 void DPOSV(char *, int *, int *, double *, int *, double *, int *, int *);
+void DPOTRF(char *, int *, double *, int *, int *);
+void DSYRK(char *, char *, int *, int *, double *, double *, int *, double *, double *, int *);
 }
 
 namespace LAMMPS_NS {
@@ -137,31 +141,65 @@ class EAPOD : protected Pointers {
   double *tmpmem;
 
   // --- Variables for environment-adaptive MLIP (EA-POD)
-  bool uncertaintyflag;
   bool eapod; // flag for EAPOD
   bool localeapod; // flag for Local-EAPOD
   int nClusters;      // number of environment clusters
-  int clusterSearchBox; // Range to search for active clusters around centroids
   int nMaxActiveClusters; // maximum (possible) number of active clusters
   int nComponents;    // number of principal components
   int Mdesc;    // number of base descriptors
   double nActiveClusters; // average number of active clusters
   int nproj;         // number of elements in projection matrix (nComponents * Mdesc * nelements)
   int ncentroids;    // number of centroids (nComponents * nClusters * nelements)
-  int hat_p;   // order of hat basis function (cluster)
-  int hat_q;   // order of hat function (cluster)
-  int hat_p1;  // order-1 of hat basis function (cluster)
-  int hat_q1;  // order-1 of hat function (cluster)
-  int hat_pq;  // hat_p*hat_q
 
   double *Proj;         // PCA Projection matrix
   double *Centroids;    // centroids of the clusters
-  double *invLeftClusterRcut2;   // Left-hand side squared cutoff redius for each cluster (nClusters)
-  double *invRightClusterRcut2;  // Right-hand side squared cutoff redius for each cluster (nClusters)
+  double *invLeftClusterRcut;    // inverse left-hand side cutoff radius for each cluster (nClusters)
+  double *invRightClusterRcut;   // inverse right-hand side cutoff radius for each cluster (nClusters)
   double *leftClusterEdges;   // Left-hand side edge activation position for each cluster (nClusters)
   double *rightClusterEdges;  // Right-hand side edge activation position for each cluster (nClusters)
-  double *invPcaSpan;         // 1/(span centroid) per PCA component and element type (nComponents*nelements)
-  int *clusterOccupancy;      // training-atom count per cluster and element type (nClusters*nelements)
+  double *clusterKernelPar;   // per cluster: eps^2 in 1/(pc^2 + eps^2), or 1/(2 sigma^2) in exp(-pc^2/(2 sigma^2))
+  double clusterBeta;         // cluster_kernel_softening: eps_k = beta*h_k
+  double clusterAlpha;        // cluster_kernel_width: sigma_k = alpha*sqrt(r_k^- r_k^+)
+  int clusterKernelType;      // cluster_kernel_type: 0 = 1/(pc^2 + eps^2), 1 = Gaussian
+
+  // cubic B-spline gate (environment_gate_type 1): basis N_j on knots x_{j-2..j+2} with the
+  // centroids as knots, four ghost knots per side, out-of-range bases folded into the end experts
+  int gateType;              // environment_gate_type: 0 = cutoff x kernel, 1 = cubic B-spline
+  int bsgKnots;              // bspline_gate_knots: 0 = centroids, 1 = uniform (fit only)
+  int bsg_ncellmax;          // lookup cells per element
+  double *bsg_x;             // [nelements*(nClusters+2)] interval starts x_{-1}..x_K
+  double *bsg_invh;          // [nelements*(nClusters+1)] inverse interval widths
+  double *bsg_coef;          // [nelements*(nClusters+1)*16] cubic coefficients of the 4 bases per interval
+  double *bsg_invd;          // [nelements] inverse lookup cell width
+  int *bsg_ncell;            // [nelements] number of lookup cells
+  int *bsg_tab;              // [nelements*bsg_ncellmax] interval at the start of each cell
+  int clusterCutoffType;      // cluster_cutoff_type: 0 = hat (1-(pc/r)^4)^6, 1 = C-infinity
+
+  // ---- active learning: calibrated QBC + per-expert leverage ----
+  int uncertaintyflag;
+  int ncommittee;          // committee window size m
+  double uq_eps;           // Gram regularization: lambda_k = eps*tr(G_k)/M
+  double uq_wF;            // force weight in G_k (0 = energy-only)
+  double *Lgram;           // [nelements*nClusters][M(M+1)/2] row-packed lower Cholesky factors
+  double *uqref;           // [nelements*nClusters][3] = gamma_ref, sigmaE_ref, sigmaF_ref
+  std::vector<double> uqbuf;
+  std::vector<int> uqwin;
+
+  void read_cluster_gram_file(const std::string &coeff_file);
+  void uq_offsets(int *o, int Nj) const;
+  int uq_scratch_size(int Nj) const;
+  double *uq_scratch(int Nj);
+  void uq_pca(double *pca, const double *bd, int typei) const;
+  int uq_gate(double *P, double *dP, const double *pca, int typei, int &ks);
+  int local_gate(double pca, int typei, double *P, double *dP, int &ks) const;
+  int bspline_gate(double pca, int typei, double *P, double *dP, int &ks) const;
+  void build_bspline_gate();
+  int uq_window(int *win, const double *pca, int typei) const;
+  void uq_committee(double &sE2, double &sF2, double *bd, double *bdd, int N,
+                    const int *win, int typei, double *dc, double *F);
+  void uq_training(double *Gram, double *val, int *grp, double *x, int *atomtype, int *alist,
+                   int *jlist, int *pairnumsum, int natom, int pass);
+  void peratom_uncertainty(double *out, double *bd, double *bdd, int Nj, double *tm, int *ti);
 
   double *bd;           // base descriptors
   double *bdd;          // derivatives of the base descriptors with respect to the atomic positions
@@ -170,7 +208,6 @@ class EAPOD : protected Pointers {
   double *sumU;         // [Ne*K3*nrbf3]
   double *forcecoeff;   // [Ne*K3*nrbf3]
   double *tmpenvmem;    // [2*nMaxActiveClusters || 3*nClusters + 3*nComponents]
-
 
 
   int Njmax;
@@ -220,7 +257,6 @@ class EAPOD : protected Pointers {
 
   void read_pod_file(const std::string &pod_file);
   void read_model_coeff_file(const std::string &coeff_file);
-  void read_cluster_occupancy_file(const std::string &coeff_file);
 
   void read_pair_radii(double **&arr, const std::vector<std::string> &words,
                        int Ne, const char *name);
@@ -249,12 +285,7 @@ class EAPOD : protected Pointers {
   void init_active_angular_ranges();
 
   static inline void cutoff_exp(double r, double invrmax, double e_v, double &fcut, double &dfcut);
-  static inline void cutoff_poly_sq(double r, double invrmax, double &fcut, double &dfcut);
   static inline void cutoff_hat(double r, double invrmax, double &fcut, double &dfcut);
-  static inline void cluster_cutoff_hat(double pc, double inv_rcut2, double &fcut, double &dfcut);
-  static inline void cluster_cutoff_poly_sq(double pc, double inv_rcut2, double &fcut, double &dfcut);
-  static inline void cluster_cutoff_hat_train(double u, double &fcut, double &dfcut_du);
-  static inline void cluster_cutoff_poly_sq_train(double u, double &fcut, double &dfcut);
 
   static inline void find_active_clusters(double pca, double* ledges, double* redges,
                                           const int nClusters, const int nMaxActiveClusters,
@@ -284,10 +315,11 @@ class EAPOD : protected Pointers {
                       double *abf, double *abfx, double *abfy, double *abfz, int *tj, int Nj);
 
   void descriptors(double *gd, double *gdd, double *basedesc, double *probdesc, double *x,
-                   int *atomtype, int *alist, int *jlist, int *pairnumsum, int natom);
+                   int *atomtype, int *alist, int *jlist, int *pairnumsum, int natom,
+                   double *gdv = nullptr);
 
   void descriptors(double *gd, double *gdd, double *basedesc, double *x, int *atomtype, int *alist,
-                   int *jlist, int *pairnumsum, int natom);
+                   int *jlist, int *pairnumsum, int natom, double *gdv = nullptr);
 
   void peratombase_descriptors(double *bd, double *bdd, double *rij, double *temp, int *ti, int *tj, int Nj);
   double peratombase_coefficients(double *cb, double *bd, int *ti);
@@ -300,7 +332,7 @@ class EAPOD : protected Pointers {
   void cluster_weight_derivatives(double *dP_dpca, const double *dD_dpca, const double *P, const double *D,
                                   double S1, int nk);
   void peratomlocalenvironment_descriptors(double *P, double *dP_dR, double *B, double *dB_dR,
-                                      double *tmp, int elem, int nNeighbors);
+                                           double *tmp, int elem, int nNeighbors);
 
   void base_descriptors(double *basedesc, double *x, int *atomtype, int *alist, int *jlist,
                         int *pairnumsum, int natom);
@@ -312,7 +344,7 @@ class EAPOD : protected Pointers {
   double peratomenergyforce2(double *fij, double *rij, double *temp, int *ti, int *tj, int Nj);
 
   double energyforce(double *force, double *x, int *atomtype, int *alist, int *jlist,
-                     int *pairnumsum, int natom);
+                     int *pairnumsum, int natom, double *virial = nullptr);
 
   void tallyforce(double *force, double *fij, int *ai, int *aj, int N);
 
@@ -323,10 +355,6 @@ class EAPOD : protected Pointers {
                            int *ind2, int n12);
 
   void calculateClusterEdges(int nClusters, double nActiveClusters, int nComponents, int nelements);
-
-  void calculatePcaSpan();
-
-  void peratom_uncertainty(double *out, double *bd, double *bdd, int Nj, double *tm, int *ti);
 };
 
 }    // namespace LAMMPS_NS

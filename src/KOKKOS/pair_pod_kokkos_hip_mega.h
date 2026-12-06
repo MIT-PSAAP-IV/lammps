@@ -197,7 +197,9 @@ template <typename T, typename TA> struct MegaArgs {
   FcArgs<T> fc;
 
   // local EA-POD
-  const T *proj, *ledges, *redges, *cent, *cefs, *invlcut2, *invrcut2;
+  const T *proj, *ledges, *redges, *cent, *cefs, *invlcut, *invrcut;
+  const T *kpar;       // the gate, as lenv_weight(): kernel parameter of each cluster,
+  int ctype, ktype;    // cutoff type and kernel type
   int nCls, nDes, nCoeff, nActMax, nl2, nl3, nl4;
 
   // outputs
@@ -508,15 +510,17 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
   // cluster tables of the element (lane c: cluster c) and the projection (lanes m, m + 64) in
   // registers for stage 4, loaded at the start of stage LPRE_AT to hide their latency
   constexpr int LPRE_AT = mega_has(S0, S1, MS_LOCALENV) ? ((3 < S0) ? S0 : 3) : -1;
-  T lre = T(0), lle = T(0), lce = T(0), lirc = T(0), lilc = T(0), lpv0 = T(0), lpv1 = T(0);
+  T lre = T(0), lle = T(0), lce = T(0), lirc = T(0), lilc = T(0), lkpc = T(0), lpv0 = T(0),
+    lpv1 = T(0);
   auto lpre_load = [&]() {
     const int ncct = itype * a.nCls;
     if (lane < a.nCls) {
       lre = a.redges[ncct + lane];
       lle = a.ledges[ncct + lane];
       lce = a.cent[ncct + lane];
-      lirc = a.invrcut2[ncct + lane];
-      lilc = a.invlcut2[ncct + lane];
+      lirc = a.invrcut[ncct + lane];
+      lilc = a.invlcut[ncct + lane];
+      lkpc = a.kpar[ncct + lane];
     }
     const T *pr = a.proj + itype * nDes;
     if (lane < nDes) lpv0 = pr[lane];
@@ -776,27 +780,23 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
         Dk[k] = dDk[k] = Pk[k] = T(0);
         if (k < kni) {
           const int kg = k + kncct;
-          T ck, irk, ilk;
+          T ck, irk, ilk, kpk;
           if (PRE && (kl + k < nCls)) {
             ck = __shfl(lce, kl + k);
             irk = __shfl(lirc, kl + k);
             ilk = __shfl(lilc, kl + k);
+            kpk = __shfl(lkpc, kl + k);
           } else {
             ck = a.cent[kg];
-            irk = a.invrcut2[kg];
-            ilk = a.invlcut2[kg];
+            irk = a.invrcut[kg];
+            ilk = a.invlcut[kg];
+            kpk = a.kpar[kg];
           }
           const T pc = pcaiT - ck;
-          const T inv_rcut2 = (pc >= static_cast<T>(0.0)) ? irk : ilk;
-          const T y2 = (pc * pc) * inv_rcut2;
-          const T omy = static_cast<T>(1.0) - y2 * y2;
-          const T omy2 = omy * omy;
-          const T fcut = omy2 * omy2;
-          const T dfcut = static_cast<T>(-8.0) * inv_rcut2 * y2 * omy2 * omy;
-          const T invDk = static_cast<T>(1.0) / (pc * pc + static_cast<T>(1e-20));
-          const T fDk = fcut * invDk;
+          const T inv_rc = (pc >= static_cast<T>(0.0)) ? irk : ilk;
+          T fDk;
+          lenv_weight(pc, inv_rc, kpk, a.ctype, a.ktype, fDk, dDk[k]);
           Dk[k] = fDk;
-          dDk[k] = static_cast<T>(2.0) * pc * invDk * (dfcut - fDk);
           sumfDi += static_cast<TA>(fDk);
           S += static_cast<TA>(dDk[k]);
           if (fDk > Dmax) {
@@ -812,7 +812,7 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
 #pragma unroll
       for (int k = 0; k < KM; k++)
         if (k < kni) {
-          Pk[k] = static_cast<T>(static_cast<TA>(Dk[k]) * sumfDi);
+          Pk[k] = (kni == 1) ? static_cast<T>(1.0) : static_cast<T>(static_cast<TA>(Dk[k]) * sumfDi);
           eival += sumE[k] * static_cast<TA>(Pk[k]);
           const TA dk = sumE[k] - Er;
           gd += static_cast<TA>(dDk[k]) * dk;
@@ -821,7 +821,8 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
       if (lane == 0) {
         a.ei[i] = static_cast<T>(eival);
       }
-      const T Ui = static_cast<T>((gd - S * pd) * sumfDi);
+      // P = 1 and U = 0 with one active cluster, as pod_local_gate()
+      const T Ui = (kni == 1) ? static_cast<T>(0.0) : static_cast<T>((gd - S * pd) * sumfDi);
       T cbm[2] = {T(0), T(0)};
 #pragma unroll
       for (int q = 0; q < 2; q++) {
@@ -899,15 +900,9 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
       for (int k = 0; k < kni; ++k) {
         const int kg = k + kncct;
         const T pc = pcaiT - a.cent[kg];
-        const T inv_rcut2 = (pc >= static_cast<T>(0.0)) ? a.invrcut2[kg] : a.invlcut2[kg];
-        const T y2 = (pc * pc) * inv_rcut2;
-        const T omy = static_cast<T>(1.0) - y2 * y2;
-        const T omy2 = omy * omy;
-        const T fcut = omy2 * omy2;
-        const T dfcut = static_cast<T>(-8.0) * inv_rcut2 * y2 * omy2 * omy;
-        const T invDk = static_cast<T>(1.0) / (pc * pc + static_cast<T>(1e-20));
-        const T fDk = fcut * invDk;
-        const T dfDkdpc = static_cast<T>(2.0) * pc * invDk * (dfcut - fDk);
+        const T inv_rc = (pc >= static_cast<T>(0.0)) ? a.invrcut[kg] : a.invlcut[kg];
+        T fDk, dfDkdpc;
+        lenv_weight(pc, inv_rc, a.kpar[kg], a.ctype, a.ktype, fDk, dfDkdpc);
         dk_s[k] = fDk;
         ddk_s[k] = dfDkdpc;
         sumfDi += static_cast<TA>(fDk);
@@ -926,7 +921,7 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
       for (int k = 0; k < kni; ++k) {
         TA sumE = pe_s[k * LP];
         for (int q = 1; q < LP; q++) sumE += pe_s[k * LP + q];
-        const T Pk = static_cast<T>(static_cast<TA>(dk_s[k]) * sumfDi);
+        const T Pk = (kni == 1) ? static_cast<T>(1.0) : static_cast<T>(static_cast<TA>(dk_s[k]) * sumfDi);
         pk_s[k] = Pk;
         eival += sumE * static_cast<TA>(Pk);
         const TA dk = sumE - Er;    // exactly zero for k = kr
@@ -935,7 +930,8 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
       }
       a.ei[i] = static_cast<T>(eival);
       // U is stored as T in the multi-kernel path
-      uv_s[0] = static_cast<TA>(static_cast<T>((gd - S * pd) * sumfDi));
+      // (P = 1 and U = 0 with one active cluster)
+      uv_s[0] = (kni == 1) ? TA(0) : static_cast<TA>(static_cast<T>((gd - S * pd) * sumfDi));
     }
     __syncthreads();
     // cb(m) = U proj(m) + sum_k cefs(m, k) P_k, overwriting the descriptors
