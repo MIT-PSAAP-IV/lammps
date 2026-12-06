@@ -2811,6 +2811,10 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
   }
 #endif
 
+  // pod_dispatch_int() does nothing outside [1, POD_MAX_ACT_CLS]
+  if ((nMaxActiveClusters < 1) || (nMaxActiveClusters > POD_MAX_ACT_CLS))
+    error->one(FLERR, "Pair style pod/kk supports 1 to {} active clusters, not {}",
+               POD_MAX_ACT_CLS, nMaxActiveClusters);
   pod_dispatch_int<1, POD_MAX_ACT_CLS>(nMaxActiveClusters, [&](auto NAC) {
       constexpr int nac = decltype(NAC)::value;
       this->template blockatom_local_environment_descriptors_impl<nac>(ei, cb, B, Ni);
