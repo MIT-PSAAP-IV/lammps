@@ -3325,7 +3325,8 @@ bool PairPODKokkos<DeviceType>::mega_block(int gi1, int Ni)
       a.frec_i = mega_frec_i.data();
       a.frec_d = mega_frec_d.data();
     }
-    a.hf = PODHIP::mega_is_hf(a) ? 1 : 0;
+    // the Hf instances evaluate the gate with the hat cutoff and the kernel 1/(pc^2 + kpar)
+    a.hf = (PODHIP::mega_is_hf(a) && (a.ctype == 0) && (a.ktype == 0)) ? 1 : 0;
     if (!a.rowmono) a.hf = 0;    // the Hf kernel needs the row table
     if (mega_hfoff) a.hf = 0;
     if (!mega_logged && (comm->me == 0)) {

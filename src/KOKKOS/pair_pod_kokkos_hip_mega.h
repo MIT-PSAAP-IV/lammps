@@ -795,7 +795,7 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
           const T pc = pcaiT - ck;
           const T inv_rc = (pc >= static_cast<T>(0.0)) ? irk : ilk;
           T fDk;
-          lenv_weight(pc, inv_rc, kpk, a.ctype, a.ktype, fDk, dDk[k]);
+          lenv_weight(pc, inv_rc, kpk, HF ? 0 : a.ctype, HF ? 0 : a.ktype, fDk, dDk[k]);
           Dk[k] = fDk;
           sumfDi += static_cast<TA>(fDk);
           S += static_cast<TA>(dDk[k]);
@@ -902,7 +902,7 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
         const T pc = pcaiT - a.cent[kg];
         const T inv_rc = (pc >= static_cast<T>(0.0)) ? a.invrcut[kg] : a.invlcut[kg];
         T fDk, dfDkdpc;
-        lenv_weight(pc, inv_rc, a.kpar[kg], a.ctype, a.ktype, fDk, dfDkdpc);
+        lenv_weight(pc, inv_rc, a.kpar[kg], HF ? 0 : a.ctype, HF ? 0 : a.ktype, fDk, dfDkdpc);
         dk_s[k] = fDk;
         ddk_s[k] = dfDkdpc;
         sumfDi += static_cast<TA>(fDk);
