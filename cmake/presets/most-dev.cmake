@@ -3,25 +3,15 @@
 # are removed. The resulting binary should be able to run most inputs.
 
 set(ALL_PACKAGES
-  BODY
   COLVARS
-  COMPRESS
   EXTRA-COMMAND
   EXTRA-COMPUTE
   EXTRA-DUMP
   EXTRA-FIX
-  EXTRA-MOLECULE
-  EXTRA-PAIR
-  GRAPHICS
   LEPTON
   MANYBODY
-  MEAM
   MISC
-  ML-IAP
-  ML-PACE
   ML-POD
-  ML-SNAP
-  MOLECULE
   RIGID)
 
 foreach(PKG ${ALL_PACKAGES})
