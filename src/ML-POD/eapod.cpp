@@ -29,6 +29,7 @@
 #include <cstring>
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 // header file. Moved down here to avoid polluting other headers with its defines
 #include "eapod.h"
@@ -43,9 +44,10 @@ static constexpr int MAXLINE=1024;
 EAPOD::EAPOD(LAMMPS *_lmp, const std::string &pod_file, const std::string &coeff_file) :
     Pointers(_lmp), elemindex(nullptr), rin(nullptr), rcut(nullptr),
     besselparams(nullptr), Phi(nullptr), coeff(nullptr), Proj(nullptr), Centroids(nullptr),
-    invLeftClusterRcut2(nullptr), invRightClusterRcut2(nullptr),
-    leftClusterEdges(nullptr), rightClusterEdges(nullptr),
-    invPcaSpan(nullptr), clusterOccupancy(nullptr),
+    invLeftClusterRcut(nullptr), invRightClusterRcut(nullptr),
+    leftClusterEdges(nullptr), rightClusterEdges(nullptr), clusterKernelPar(nullptr),
+    bsg_x(nullptr), bsg_invh(nullptr), bsg_coef(nullptr), bsg_invd(nullptr), bsg_ncell(nullptr),
+    bsg_tab(nullptr),
     bd(nullptr), bdd(nullptr), pd(nullptr), pdd(nullptr),
     pn3(nullptr), pq3_m(nullptr), pq3_d(nullptr), pc3(nullptr), ps3(nullptr),
     pa4(nullptr), pb4(nullptr), pc4(nullptr),
@@ -64,13 +66,14 @@ EAPOD::EAPOD(LAMMPS *_lmp, const std::string &pod_file, const std::string &coeff
   eapod = 0;
   localeapod = 0;
   nActiveClusters = 0;
-  clusterSearchBox = 0.5*nActiveClusters + 1;
-  hat_p = 2;
-  hat_q = 2;
-  hat_p1 = hat_p - 1;
-  hat_q1 = hat_q - 1;
-  hat_pq = hat_p*hat_q;
   nComponents = 1;
+  clusterBeta = 0.0;
+  clusterAlpha = 0.5 / sqrt(2.0 * log(2.0));    // G(r/2) = 1/2
+  clusterKernelType = 0;
+  clusterCutoffType = 0;
+  gateType = 0;
+  bsgKnots = 0;
+  bsg_ncellmax = 0;
   besseldegree = 4;
   inversedegree = 8;
   nbesselpars = 3;
@@ -105,7 +108,12 @@ EAPOD::EAPOD(LAMMPS *_lmp, const std::string &pod_file, const std::string &coeff
   nhermite_grid = 1000;
   nhermite_bins = nhermite_grid-1;
 
-  uncertaintyflag = false;
+  uncertaintyflag = 0;
+  ncommittee = 0;          // auto
+  uq_eps = 1.0e-8;
+  uq_wF = 0.0;
+  Lgram = nullptr;
+  uqref = nullptr;
 
   // read pod input file to podstruct
   read_pod_file(pod_file);
@@ -126,12 +134,17 @@ EAPOD::~EAPOD()
   memory->destroy(invrdiff);
   memory->destroy(Proj);
   memory->destroy(Centroids);
-  memory->destroy(invLeftClusterRcut2);
-  memory->destroy(invRightClusterRcut2);
+  memory->destroy(invLeftClusterRcut);
+  memory->destroy(invRightClusterRcut);
   memory->destroy(leftClusterEdges);
   memory->destroy(rightClusterEdges);
-  memory->destroy(invPcaSpan);
-  memory->destroy(clusterOccupancy);
+  memory->destroy(clusterKernelPar);
+  memory->destroy(bsg_x);
+  memory->destroy(bsg_invh);
+  memory->destroy(bsg_coef);
+  memory->destroy(bsg_invd);
+  memory->destroy(bsg_ncell);
+  memory->destroy(bsg_tab);
   memory->destroy(bd);
   memory->destroy(bdd);
   memory->destroy(pd);
@@ -168,6 +181,8 @@ EAPOD::~EAPOD()
   memory->destroy(bs_r0);
   memory->destroy(bs_invh);
   memory->destroy(bs_base);
+  memory->destroy(Lgram);
+  memory->destroy(uqref);
 }
 
 void EAPOD::read_pod_file(const std::string &pod_file)
@@ -240,16 +255,34 @@ void EAPOD::read_pod_file(const std::string &pod_file)
       if (words.size() != 2)
         error->one(FLERR,"Improper POD file.", utils::getsyserror());
 
+      if (keywd == "enable_active_learning")
+        uncertaintyflag = utils::inumeric(FLERR,words[1],false,lmp);
+      if (keywd == "committee_size")
+        ncommittee = utils::inumeric(FLERR,words[1],false,lmp);
+      if (keywd == "uq_gram_regularization")
+        uq_eps = utils::numeric(FLERR,words[1],false,lmp);
+      if (keywd == "uq_gram_force_weight")
+        uq_wF = utils::numeric(FLERR,words[1],false,lmp);
+
       if (keywd == "number_of_environment_clusters")
         nClusters = utils::inumeric(FLERR,words[1],false,lmp);
       if (keywd == "number_of_active_clusters")
         nActiveClusters = utils::numeric(FLERR,words[1],false,lmp);
-      if (keywd == "enable_active_learning")
-        uncertaintyflag = utils::inumeric(FLERR,words[1],false,lmp);
-      if (keywd == "order_of_cluster_activation_basis")
-        hat_p = utils::numeric(FLERR,words[1],false,lmp);
-      if (keywd == "order_of_cluster_activation_hat")
-        hat_q = utils::numeric(FLERR,words[1],false,lmp);
+      if (keywd == "cluster_kernel_softening")
+        clusterBeta = utils::numeric(FLERR,words[1],false,lmp);
+      if (keywd == "environment_gate_type")
+        gateType = utils::inumeric(FLERR,words[1],false,lmp);
+      if (keywd == "bspline_gate_knots") {
+        if (words[1] == "centroids") bsgKnots = 0;
+        else if (words[1] == "uniform") bsgKnots = 1;
+        else error->all(FLERR,"Unknown bspline_gate_knots {} in POD file", words[1]);
+      }
+      if (keywd == "cluster_kernel_type")
+        clusterKernelType = utils::inumeric(FLERR,words[1],false,lmp);
+      if (keywd == "cluster_kernel_width")
+        clusterAlpha = utils::numeric(FLERR,words[1],false,lmp);
+      if (keywd == "cluster_cutoff_type")
+        clusterCutoffType = utils::inumeric(FLERR,words[1],false,lmp);
       if (keywd == "number_of_principal_components")
         nComponents = utils::inumeric(FLERR,words[1],false,lmp);
       if (keywd == "number_of_bessel_parameters")
@@ -374,14 +407,28 @@ void EAPOD::read_pod_file(const std::string &pod_file)
   if (nActiveClusters >= 1.0) localeapod = 1;
   if ( (localeapod) && (nComponents != 1))
     error->all(FLERR,"local EA-POD with multiple PCA components is not supported yet. Please use one principal component.");
-  clusterSearchBox = 0.5 * nActiveClusters + 1;
-  nMaxActiveClusters = clusterSearchBox + 1;
+  nMaxActiveClusters = std::ceil(nActiveClusters);
+  if ((gateType != 0) && (gateType != 1))
+    error->all(FLERR,"environment_gate_type must be 0 (cutoff gate) or 1 (cubic B-spline)");
+  if (gateType == 1) {
+    if (nClusters < 2) error->all(FLERR,"the cubic B-spline gate requires at least 2 clusters");
+    if (nComponents != 1)
+      error->all(FLERR,"the cubic B-spline gate requires one principal component");
+    localeapod = 1;
+    nActiveClusters = 4.0;    // sets the cluster edges, not used
+    nMaxActiveClusters = MIN(4, nClusters);
+  }
+  if (clusterBeta < 0.0) error->all(FLERR,"cluster_kernel_softening must be non-negative");
+  if ((clusterCutoffType != 0) && (clusterCutoffType != 1))
+    error->all(FLERR,"cluster_cutoff_type must be 0 (hat) or 1 (smooth)");
+  if ((clusterKernelType != 0) && (clusterKernelType != 1))
+    error->all(FLERR,"cluster_kernel_type must be 0 (inverse square) or 1 (Gaussian)");
+  if (clusterAlpha <= 0.0) error->all(FLERR,"cluster_kernel_width must be positive");
 
-  if (uncertaintyflag && !eapod) uncertaintyflag = false;
+  if (ncommittee <= 0) ncommittee = MAX(2, nMaxActiveClusters);
+  ncommittee = MIN(MAX(ncommittee, 2), nClusters);
 
-  hat_pq = hat_p * hat_q;
-  hat_p1 = hat_p - 1;
-  hat_q1 = hat_q - 1;
+  if (uncertaintyflag && !eapod) uncertaintyflag = 0;
 
   memory->create(elemindex, Ne, Ne, "elemindex");
   int k = 0;
@@ -484,11 +531,20 @@ void EAPOD::read_pod_file(const std::string &pod_file)
       }
     }
     utils::logmesg(lmp, "enable active learning: {}\n", (int)uncertaintyflag);
+    utils::logmesg(lmp, "committee size: {}\n", ncommittee);
     utils::logmesg(lmp, "number of environment clusters: {}\n", nClusters);
     utils::logmesg(lmp, "enable local ea-pod: {}\n", (int)localeapod);
+    if (gateType == 1) {
+      utils::logmesg(lmp, "environment gate: cubic B-spline, knots at the {}\n",
+                     bsgKnots ? "uniform grid" : "cluster centroids");
+    } else if (localeapod) {
+      utils::logmesg(lmp, "cluster kernel type: {}\n",
+                     clusterKernelType ? "Gaussian" : "inverse square");
+      if (clusterKernelType == 1) utils::logmesg(lmp, "cluster kernel width: {}\n", clusterAlpha);
+      else utils::logmesg(lmp, "cluster kernel softening: {}\n", clusterBeta);
+      utils::logmesg(lmp, "cluster cutoff type: {}\n", clusterCutoffType ? "smooth" : "hat");
+    }
     utils::logmesg(lmp, "number of active clusters: {}\n", nActiveClusters);
-    utils::logmesg(lmp, "order of cluster activation basis: {}\n", hat_p);
-    utils::logmesg(lmp, "order of cluster activation hat function: {}\n", hat_q);
     utils::logmesg(lmp, "number of principal components: {}\n", nComponents);
 
     utils::logmesg(lmp, "number of bessel parameters: {}\n", nbesselpars);
@@ -678,17 +734,16 @@ void EAPOD::read_model_coeff_file(const std::string &coeff_file)
     if (ncentall != nComponents*nClusters*nelements)
         error->all(FLERR,"number of coefficients in the projection file is not correct");
 
-    if (uncertaintyflag) {
-      memory->create(invPcaSpan, nComponents*nelements, "pod:invPcaSpan");
-      calculatePcaSpan();
-      read_cluster_occupancy_file(coeff_file);
+    if (uncertaintyflag == 1) {    // QBC + leverage
+      read_cluster_gram_file(coeff_file);
     }
 
     if (localeapod) {
-      memory->create(invLeftClusterRcut2, ncentall, "pod:invLeftClusterRcut2");
-      memory->create(invRightClusterRcut2, ncentall, "pod:invRightClusterRcut2");
+      memory->create(invLeftClusterRcut, ncentall, "pod:invLeftClusterRcut");
+      memory->create(invRightClusterRcut, ncentall, "pod:invRightClusterRcut");
       memory->create(leftClusterEdges, ncentall, "pod:leftClusterEdges");
       memory->create(rightClusterEdges, ncentall, "pod:rightClusterEdges");
+      memory->create(clusterKernelPar, ncentall, "pod:clusterKernelPar");
       calculateClusterEdges(nClusters, nActiveClusters, nComponents, nelements);
     }
   }
@@ -702,85 +757,67 @@ void EAPOD::read_model_coeff_file(const std::string &coeff_file)
   }
 }
 
-void EAPOD::read_cluster_occupancy_file(const std::string &coeff_file)
+void EAPOD::read_cluster_gram_file(const std::string &coeff_file)
 {
-  std::string occfilename = coeff_file;
-  auto pos = occfilename.rfind("_coefficients");
-  if (pos != std::string::npos) {
-    occfilename.replace(pos, std::string("_coefficients").size(), "_cluster_occupancy");
-  } else {
-    // fallback: strip a trailing .pod (if any) and append the occupancy suffix
-    auto dot = occfilename.rfind(".pod");
-    if (dot != std::string::npos) occfilename.erase(dot);
-    occfilename += "_cluster_occupancy.pod";
+  std::string fname = coeff_file;
+  auto pos = fname.rfind("_coefficients");
+  if (pos != std::string::npos) fname.replace(pos, std::string("_coefficients").size(), "_cluster_gram");
+  else {
+    auto dot = fname.rfind(".pod");
+    if (dot != std::string::npos) fname.erase(dot);
+    fname += "_cluster_gram.pod";
   }
 
-  int ncols = nClusters * nelements;
+  const int ng = nelements*nClusters;
+  const size_t npack = (size_t) Mdesc*(Mdesc+1)/2;
+  const size_t nval = (size_t) ng*(3 + npack);
+  std::vector<double> buf;
+  int status = 0;   // 0 ok, 1 missing, 2 bad format, 3 mismatch
 
-  SafeFilePtr fpocc;
-  int missing = 0;
   if (comm->me == 0) {
-    fpocc = utils::open_potential(occfilename, lmp, nullptr);
-    if (fpocc == nullptr) missing = 1;
+    SafeFilePtr fp = utils::open_potential(fname, lmp, nullptr);
+    if (fp == nullptr) status = 1;
+    else {
+      char line[MAXLINE];
+      int ne = -1, nk = -1, nm = -1;
+      if (fgets(line, MAXLINE, fp) == nullptr) status = 2;
+      else {
+        try {
+          ValueTokenizer w(utils::trim_comment(line));
+          w.next_string();  ne = w.next_int();  nk = w.next_int();  nm = w.next_int();
+          uq_eps = w.next_double();  uq_wF = w.next_double();
+        } catch (TokenizerException &) { status = 2; }
+      }
+      if ((status == 0) && ((ne != nelements) || (nk != nClusters) || (nm != Mdesc))) status = 3;
+      if (status == 0) {
+        buf.resize(nval);
+        for (size_t q = 0; q < nval; q++)
+          if (fscanf(fp, "%lf", &buf[q]) != 1) { status = 2; break; }
+      }
+    }
   }
-  MPI_Bcast(&missing, 1, MPI_INT, 0, world);
-  if (missing) {
+  MPI_Bcast(&status, 1, MPI_INT, 0, world);
+  if ((status == 1) || (status == 3)) {
     if (comm->me == 0)
-      error->warning(FLERR, "Cluster occupancy file {} not found; active-learning density "
-                            "metric will be unweighted", occfilename);
+      error->warning(FLERR, "Cluster gram file {} {}; QBC metrics are uncalibrated and the "
+                     "extrapolation grade is disabled (output -1)", fname,
+                     (status == 1) ? "not found" : "does not match the model");
     return;
   }
+  if (status == 2) error->all(FLERR, "Incorrect format in cluster gram file {}", fname);
 
-  char line[MAXLINE], *ptr;
-  int eof = 0;
-  int nwords = 0;
+  if (comm->me != 0) buf.resize(nval);
+  MPI_Bcast(buf.data(), (int) nval, MPI_DOUBLE, 0, world);
 
-  // header line: "cluster_occupancy: nClusters nelements"
-  while (nwords == 0) {
-    if (comm->me == 0) {
-      ptr = fgets(line, MAXLINE, fpocc);
-      if (ptr == nullptr) eof = 1;
-    }
-    MPI_Bcast(&eof, 1, MPI_INT, 0, world);
-    if (eof) break;
-    MPI_Bcast(line, MAXLINE, MPI_CHAR, 0, world);
-    nwords = utils::count_words(utils::trim_comment(line));
+  memory->create(uqref, 3*ng, "pod:uqref");
+  memory->create(Lgram, (bigint) ng*npack, "pod:Lgram");
+  for (int g = 0; g < ng; g++) {
+    const double *b = &buf[(size_t) g*(3 + npack)];
+    for (int r = 0; r < 3; r++) uqref[3*g + r] = b[r];
+    std::copy(b + 3, b + 3 + npack, &Lgram[(size_t) g*npack]);
   }
-  if (nwords != 3) error->all(FLERR, "Incorrect format in cluster occupancy file");
-
-  int nc_file, nel_file;
-  try {
-    ValueTokenizer words(utils::trim_comment(line), "\"' \t\n\r\f");
-    words.next_string();    // "cluster_occupancy:"
-    nc_file = words.next_int();
-    nel_file = words.next_int();
-  } catch (TokenizerException &e) {
-    error->all(FLERR, "Incorrect format in cluster occupancy file: {}", e.what());
-    return;
-  }
-  if ((nc_file != nClusters) || (nel_file != nelements))
-    error->all(FLERR, "cluster occupancy file does not match the model (clusters/elements)");
-
-  memory->create(clusterOccupancy, ncols, "pod:clusterOccupancy");
-  for (int i = 0; i < ncols; i++) {
-    if (comm->me == 0) {
-      ptr = fgets(line, MAXLINE, fpocc);
-      if (ptr == nullptr) eof = 1;
-    }
-    MPI_Bcast(&eof, 1, MPI_INT, 0, world);
-    if (eof) error->all(FLERR, "Incorrect format in cluster occupancy file");
-    MPI_Bcast(line, MAXLINE, MPI_CHAR, 0, world);
-    try {
-      ValueTokenizer occ(utils::trim_comment(line));
-      if (occ.count() != 1) error->all(FLERR, "Incorrect format in cluster occupancy file");
-      clusterOccupancy[i] = occ.next_int();
-    } catch (TokenizerException &e) {
-      error->all(FLERR, "Incorrect format in cluster occupancy file: {}", e.what());
-    }
-  }
-
   if (comm->me == 0)
-    utils::logmesg(lmp, "loaded cluster occupancy for active learning: {} values\n", ncols);
+    utils::logmesg(lmp, "loaded cluster gram file {} (eps = {}, wF = {})\n", fname, uq_eps, uq_wF);
 }
 
 void EAPOD::peratombase_descriptors(double *bd1, double *bdd1, double *rij, double *temp,
@@ -908,32 +945,184 @@ double EAPOD::peratombase_coefficients(double *cb, double *bd, int *ti)
   return ei;
 }
 
-inline void EAPOD::cluster_cutoff_hat(double pc, double inv_rcut2, double &fcut, double &dfcut)
+// cubic B-spline gate on the knots x_j = centroids:
+// P_k = N_k for interior experts, with ghost bases for boundaries:
+// P_0 = 1 for pca < x_{-1} and P_{K-1} = 1 for pca >= x_K
+// C-2 continuous, partition of unity, P >= 0
+inline int EAPOD::bspline_gate(double pca, int typei, double *P, double *dP, int &ks) const
 {
-  constexpr int    p  = 2;
-  constexpr int    q  = 4;
-  constexpr double PQ = -p * q;
+  const int K = nClusters;
+  const double *x = &bsg_x[(K + 2)*typei];
+  if (pca < x[0]) {
+    ks = 0;
+    P[0] = 1.0;
+    dP[0] = 0.0;
+    return 1;
+  }
+  if (pca >= x[K + 1]) {
+    ks = K - 1;
+    P[0] = 1.0;
+    dP[0] = 0.0;
+    return 1;
+  }
 
-  double y2     = pc * pc * inv_rcut2;
-  double y2pm1  = powint(y2, p - 1);
-  double y2p    = y2pm1 * y2;
-  double omy    = 1.0 - y2p;
-  double omq1   = powint(omy, q - 1);
+  // interval ii = i+1 with x_i <= pca < x_{i+1}: table lookup, then step over the knots in the cell
+  const int ncell = bsg_ncell[typei];
+  int c = static_cast<int>((pca - x[0]) * bsg_invd[typei]);
+  c = MIN(MAX(c, 0), ncell - 1);
+  int ii = bsg_tab[bsg_ncellmax*typei + c];
+  while ((ii < K) && (pca >= x[ii + 1])) ii++;
 
-  fcut  = omq1 * omy;
-  dfcut = PQ * inv_rcut2 * y2pm1 * omq1;
+  const int i = ii - 1;
+  const double invh = bsg_invh[(K + 1)*typei + ii];
+  const double u = (pca - x[ii]) * invh;
+  const double *a = &bsg_coef[16*((K + 1)*typei + ii)];
+
+  ks = MAX(i - 1, 0);
+  const int kn = MIN(i + 2, K - 1) - ks + 1;
+  for (int k = 0; k < kn; k++) P[k] = dP[k] = 0.0;
+  for (int b = 0; b < 4; b++) {
+    const double *ab = &a[4*b];
+    const int k = MIN(MAX(i - 1 + b, 0), K - 1) - ks;
+    P[k] += ab[0] + u*(ab[1] + u*(ab[2] + u*ab[3]));
+    dP[k] += (ab[1] + u*(2.0*ab[2] + 3.0*u*ab[3])) * invh;
+  }
+  return kn;
 }
 
-inline void EAPOD::cluster_cutoff_poly_sq(double pc, double inv_rcut2, double &fcut, double &dfcut)
+// knots x_{-4}..x_{K+3}: centroids + four ghost knots per side
+// for each interval [x_i, x_{i+1}], i = -1..K-1,
+// cubic spline has four nonzero bases N_{i-1}..N_{i+2}, in u = (pca - x_i)/h_i
+// lookup table for 1-D latent axis + ghost cells
+void EAPOD::build_bspline_gate()
 {
-  double u = pc * pc * inv_rcut2;
+  const int K = nClusters;
+  const int nint = K + 1;
+  constexpr int NCELLCAP = 4096;
 
-  double u2 = u * u;
-  double omu = 1.0 - u;
+  std::vector<double> t(K + 8);
+  std::vector<int> ncell(nelements);
+  std::vector<double> span(nelements), dmin(nelements);
+  for (int e = 0; e < nelements; e++) {
+    const double *c = &Centroids[K*e];
+    span[e] = c[K - 1] - c[0];
+    double d = span[e];
+    for (int k = 0; k < K - 1; k++) d = MIN(d, c[k + 1] - c[k]);
+    if ((span[e] <= 0.0) || (d <= 1e-12 * span[e]))
+      error->all(FLERR, "B-spline gate: cluster centroids of element {} coincide", e + 1);
+    dmin[e] = d;
+  }
 
-  // fcut(u) = 1 - 10 * u3 + 15 * u4 - 6 * u5;
-  fcut = 1.0 - u2 * u * (10.0 - u * (15.0 - 6.0 * u));
-  dfcut = -30.0 * u2 * omu * omu * inv_rcut2;
+  bsg_ncellmax = 1;
+  for (int e = 0; e < nelements; e++) {
+    const double *c = &Centroids[K*e];
+    const double w = span[e] + (c[1] - c[0]) + (c[K - 1] - c[K - 2]);
+    ncell[e] = MIN(MAX(static_cast<int>(std::ceil(w / dmin[e])), 1), NCELLCAP);
+    bsg_ncellmax = MAX(bsg_ncellmax, ncell[e]);
+  }
+
+  memory->destroy(bsg_x);
+  memory->destroy(bsg_invh);
+  memory->destroy(bsg_coef);
+  memory->destroy(bsg_invd);
+  memory->destroy(bsg_ncell);
+  memory->destroy(bsg_tab);
+  memory->create(bsg_x, (K + 2)*nelements, "pod:bsg_x");
+  memory->create(bsg_invh, nint*nelements, "pod:bsg_invh");
+  memory->create(bsg_coef, 16*nint*nelements, "pod:bsg_coef");
+  memory->create(bsg_invd, nelements, "pod:bsg_invd");
+  memory->create(bsg_ncell, nelements, "pod:bsg_ncell");
+  memory->create(bsg_tab, bsg_ncellmax*nelements, "pod:bsg_tab");
+
+  for (int e = 0; e < nelements; e++) {
+    const double *c = &Centroids[K*e];
+    const double d0 = c[1] - c[0], d1 = c[K - 1] - c[K - 2];
+    for (int q = 0; q < 4; q++) {
+      t[q] = c[0] - (4 - q) * d0;              // x_{-4} ... x_{-1}
+      t[K + 4 + q] = c[K - 1] + (q + 1) * d1;  // x_K ... x_{K+3}
+    }
+    for (int k = 0; k < K; k++) t[k + 4] = c[k];
+
+    double *x = &bsg_x[(K + 2)*e];
+    for (int q = 0; q < K + 2; q++) x[q] = t[q + 3];  // x_{-1} ... x_K
+
+    for (int ii = 0; ii < nint; ii++) {
+      const int span_t = ii + 3;    // t[span_t] = x_i
+      const double h = t[span_t + 1] - t[span_t];
+      bsg_invh[nint*e + ii] = 1.0 / h;
+
+      // values of the 4 bases at u = 0, 1/3, 2/3, 1 (Cox-de Boor),
+      // Newton forward differences give the coefficients in u
+      double v[4][4];
+      for (int s = 0; s < 4; s++) {
+        const double xs = t[span_t] + h * s / 3.0;
+        double N[4] = {1.0, 0.0, 0.0, 0.0}, left[4], right[4];
+        for (int j = 1; j <= 3; j++) {
+          left[j] = xs - t[span_t + 1 - j];
+          right[j] = t[span_t + j] - xs;
+          double saved = 0.0;
+          for (int r = 0; r < j; r++) {
+            const double tmp = N[r] / (right[r + 1] + left[j - r]);
+            N[r] = saved + right[r + 1] * tmp;
+            saved = left[j - r] * tmp;
+          }
+          N[j] = saved;
+        }
+        for (int b = 0; b < 4; b++) v[b][s] = N[b];
+      }
+      double *a = &bsg_coef[16*(nint*e + ii)];
+      for (int b = 0; b < 4; b++) {
+        const double d1f = v[b][1] - v[b][0];
+        const double d2f = v[b][2] - 2.0*v[b][1] + v[b][0];
+        const double d3f = v[b][3] - 3.0*v[b][2] + 3.0*v[b][1] - v[b][0];
+        a[4*b + 0] = v[b][0];
+        a[4*b + 1] = 3.0 * (d1f - 0.5*d2f + d3f/3.0);
+        a[4*b + 2] = 9.0 * (0.5*d2f - 0.5*d3f);
+        a[4*b + 3] = 27.0 * (d3f/6.0);
+      }
+    }
+
+    const double w = x[K + 1] - x[0];
+    bsg_ncell[e] = ncell[e];
+    bsg_invd[e] = ncell[e] / w;
+    int ii = 0;
+    for (int q = 0; q < ncell[e]; q++) {
+      const double xq = x[0] + q * w / ncell[e];
+      while ((ii < K) && (x[ii + 1] <= xq)) ii++;
+      bsg_tab[bsg_ncellmax*e + q] = ii;
+    }
+    for (int q = ncell[e]; q < bsg_ncellmax; q++) bsg_tab[bsg_ncellmax*e + q] = K;
+  }
+}
+
+// cluster cutoffs in s = pc/r_k: f and df/ds, with f = 1 at s = 0 and f = 0 at |s| = 1
+// hat: f = (1 - s^4)^6, same order as before (p = 2, q = 2(p+1))
+static inline void cluster_cutoff_hat(double s, double &f, double &dfds)
+{
+  const double y = s * s;
+  const double omy = 1.0 - y * y;
+  const double omy2 = omy * omy;
+  const double omy5 = omy2 * omy2 * omy;
+  f = omy5 * omy;
+  dfds = -24.0 * s * y * omy5;
+}
+
+// C-infinity: f = Psi(1 - |s|), Psi(t) = 1/(1 + exp(1/t - 1/(1-t))), no plateau;
+// df/dt = f (1 - f) (1/t^2 + 1/(1-t)^2).  Past a = 80 the cutoff is below 1e-34 and is set to zero.
+static inline void cluster_cutoff_smooth(double s, double &f, double &dfds)
+{
+  const double as = fabs(s);
+  f = (as == 0.0) ? 1.0 : 0.0;
+  dfds = 0.0;
+  if ((as == 0.0) || (as >= 1.0)) return;
+  const double r = 1.0 / (as * (1.0 - as));
+  const double it = as * r;            // 1/t
+  const double is = (1.0 - as) * r;    // 1/(1-t)
+  const double a = it - is;
+  if (a > 80.0) return;
+  f = 1.0 / (1.0 + exp(a));
+  const double dfdt = f * (1.0 - f) * (it * it + is * is);
+  dfds = (s > 0.0) ? -dfdt : dfdt;
 }
 
 // Main Routine to find active clusters.
@@ -948,85 +1137,96 @@ inline void EAPOD::find_active_clusters(double pca, double* ledges, double* redg
   ke = static_cast<int>(std::upper_bound(ledges + ks + 1, ledges + kend, pca) - ledges);
 }
 
+// gate for the 1-D latent space
+// P_k = w_k / S and dP_k/dpca = (w'_k - P_k S') / S with w_k = fcut_k g_k, S = sum_k w_k, S' = sum_k w'_k.
+// for an atom next to the centroid of cluster r the inverse-square kernel without softening has
+// w_r ~ 1/pc^2 and w'_r ~ 1/pc^3, and w'_r - P_r S' loses all digits of order 1/pc^3 (the error of dP_r
+// grows like 1/pc).  with Q_r = sum_{k!=r} P_k = 1 - P_r and S'_r = sum_{k!=r} w'_k the same row is
+// dP_r = (w'_r Q_r - P_r S'_r) / S, which has no cancelling terms; r is the cluster of largest weight
+inline int EAPOD::local_gate(double pca, int typei, double *P, double *dP, int &ks) const
+{
+  if (gateType == 1) return bspline_gate(pca, typei, P, dP, ks);
+  const int ncct = nClusters*typei;
+  int ke;
+  find_active_clusters(pca, &leftClusterEdges[ncct], &rightClusterEdges[ncct], nClusters,
+                       nMaxActiveClusters, ks, ke);
+  const int kn = ke - ks;
+  // exact for a single active cluster; avoids 0/0 when the Gaussian underflows far outside
+  if (kn == 1) {
+    P[0] = 1.0;
+    dP[0] = 0.0;
+    return 1;
+  }
+
+  double S = 0.0, dS = 0.0;
+  int kr = 0;
+  for (int k = 0; k < kn; k++) {
+    const int kg = ncct + ks + k;
+    const double pc = pca - Centroids[kg];
+    const double pc2 = pc * pc;
+    const double inv_rc = (pc >= 0.0) ? invRightClusterRcut[kg] : invLeftClusterRcut[kg];
+    double fcut, dfds;
+    if (clusterCutoffType == 1) cluster_cutoff_smooth(pc * inv_rc, fcut, dfds);
+    else cluster_cutoff_hat(pc * inv_rc, fcut, dfds);
+    // kernel g and dg/dpc = -2 pc g h, with h = g or 1/(2 sigma^2)
+    double g, h;
+    if (clusterKernelType == 1) {
+      h = clusterKernelPar[kg];
+      g = exp(-pc2 * h);
+    } else {
+      g = 1.0 / (pc2 + clusterKernelPar[kg]);
+      h = g;
+    }
+    P[k] = fcut * g;
+    dP[k] = g * (dfds * inv_rc - 2.0 * pc * h * fcut);
+    S += P[k];
+    dS += dP[k];
+    if (P[k] > P[kr]) kr = k;
+  }
+  const double invS = 1.0 / S;
+  double Qr = 0.0, dSr = 0.0;
+  for (int k = 0; k < kn; k++) {
+    P[k] *= invS;
+    if (k != kr) {
+      Qr += P[k];
+      dSr += dP[k];
+    }
+  }
+  for (int k = 0; k < kn; k++)
+    dP[k] = (k == kr) ? (dP[kr]*Qr - P[kr]*dSr) * invS : (dP[k] - P[k]*dS) * invS;
+  return kn;
+}
+
 double EAPOD::peratom_local_environment_descriptors(double *cb, double *bd, double *tm, int *ti)
 {
-  int itype = ti[0];
-  int nc    = nCoeffPerElement*itype;
-  int ncct  = nClusters*itype;
-
-  double *proj = &Proj[Mdesc*itype];
+  const int typei = ti[0];
+  const int nc = nCoeffPerElement*typei;
+  const double *proj = &Proj[Mdesc*typei];
 
   double pca = 0.0;
-  for (int m = 0; m < Mdesc; m++)
-    pca += proj[m] * bd[m];
+  for (int m = 0; m < Mdesc; m++) pca += proj[m] * bd[m];
 
-  double *ledges = &leftClusterEdges[ncct];
-  double *redges = &rightClusterEdges[ncct];
+  double *P = &tm[0];
+  double *dP = &tm[nMaxActiveClusters];
+  int ks;
+  const int kn = local_gate(pca, typei, P, dP, ks);
 
-  int ks = 0;
-  int kn = nClusters;
-  find_active_clusters(pca, ledges, redges, nClusters, nMaxActiveClusters, ks, kn);
-  kn -= ks;
-  ncct += ks;
-
-  double *cent     = &Centroids[ncct];
-  double *invlcut2 = &invLeftClusterRcut2[ncct];
-  double *invrcut2 = &invRightClusterRcut2[ncct];
-
-  double *D       = &tm[0];
-  double *dD_dpca = &tm[nMaxActiveClusters];
-
-  double fcut, dfcut;   // fcut(pc), dfcut/dpc
-  double sumfDi = 0.0;
-  double S      = 0.0;
-  int kr = 0;           // reference cluster: largest weight
-  for (int k = 0; k < kn; k++) {
-    double pc        = pca - cent[k];
-    double inv_rcut2 = (pc >= 0.0) ? invrcut2[k] : invlcut2[k];
-
-    cluster_cutoff_hat(pc, inv_rcut2, fcut, dfcut);
-
-    double invDk = 1.0 / (pc * pc + 1e-20);
-    double fDk   = fcut * invDk;
-    double dfDkdpc = 2.0 * pc * invDk * (dfcut - fDk);
-
-    D[k]       = fDk;
-    dD_dpca[k] = dfDkdpc;
-    sumfDi    += fDk;
-    S         += dfDkdpc;
-    if (fDk > D[kr]) kr = k;
-  }
-  sumfDi = 1.0 / sumfDi;
-
-  // U = dE/dpca = sum_k E_k dP_k/dpca = sum_k (g_k - P_k G) E_k, g_k = (dD_k/dpca) / sum D, G = sum_k g_k.
-  // with the energies relative to the reference cluster, d_k = E_k - E_r, this is sum_{k!=r} (g_k - P_k G) d_k.
-  // next to a centroid g_r ~ 1/pc and P_k ~ pc^2 (k != r): the terms of order E/pc that cancel in the expanded
-  // form never appear
+  // E = c0 + sum_k P_k e_k
+  // e_k = c_k B
+  // dE/dB = U Proj + sum_k P_k c_k
+  const double *ceffs = &coeff[1 + ks*Mdesc + nc];
   double ei = coeff[nc];
-  double *ceffs = &coeff[1 + ks*Mdesc + nc];
-  double Er = 0.0;
-  for (int m = 0; m < Mdesc; m++)
-    Er += ceffs[m + kr*Mdesc] * bd[m];
-  double ud = 0.0;
+  double U = 0.0;
   for (int k = 0; k < kn; k++) {
-    double Pk = D[k] * sumfDi;
-    D[k] = Pk;
-    if (k == kr) {
-      ei += Er * Pk;
-      continue;
-    }
-    double sumE = 0.0;
-    for (int m = 0; m < Mdesc; m++)
-      sumE += ceffs[m + k*Mdesc] * bd[m];
-    ei += sumE * Pk;
-    ud += (dD_dpca[k] - S * Pk) * (sumE - Er);
+    double e = 0.0;
+    for (int m = 0; m < Mdesc; m++) e += ceffs[m + k*Mdesc] * bd[m];
+    ei += P[k] * e;
+    U += dP[k] * e;
   }
 
-  const double U = ud * sumfDi;
   for (int m = 0; m < Mdesc; m++) {
     double sum = U * proj[m];
-    for (int k = 0; k < kn; k++)
-      sum += ceffs[m + k*Mdesc] * D[k];
+    for (int k = 0; k < kn; k++) sum += ceffs[m + k*Mdesc] * P[k];
     cb[m] = sum;
   }
 
@@ -1460,10 +1660,11 @@ double EAPOD::peratomenergyforce(double *fij, double *rij, double *temp,
 }
 
 double EAPOD::energyforce(double *force, double *x, int *atomtype, int *alist,
-          int *jlist, int *pairnumsum, int natom)
+          int *jlist, int *pairnumsum, int natom, double *virial)
 {
   double etot = 0.0;
   memset(force, 0, 3*natom * sizeof(*force));
+  if (virial) memset(virial, 0, 9 * sizeof(*virial));
 
   for (int i=0; i<natom; i++) {
     int Nj = pairnumsum[i+1] - pairnumsum[i]; // # neighbors around atom i
@@ -1492,6 +1693,14 @@ double EAPOD::energyforce(double *force, double *x, int *atomtype, int *alist,
       etot += peratomenergyforce(fij, rij, &tmpmem[6*Nj], ti, tj, Nj);
 
       tallyforce(force, fij, ai, aj, Nj);
+
+      // virial W_ab = -sum_n rij_a * fij_b, same convention as pair_pod.cpp
+      if (virial) {
+        for (int n=0; n<Nj; n++)
+          for (int a=0; a<3; a++)
+            for (int b=0; b<3; b++)
+              virial[3*a + b] -= rij[a + 3*n]*fij[b + 3*n];
+      }
     }
   }
 
@@ -1535,10 +1744,11 @@ void EAPOD::base_descriptors(double *basedesc, double *x,
 }
 
 void EAPOD::descriptors(double *gd, double *gdd, double *basedesc, double *x,
-        int *atomtype, int *alist, int *jlist, int *pairnumsum, int natom)
+        int *atomtype, int *alist, int *jlist, int *pairnumsum, int natom, double *gdv)
 {
   memset(gd, 0, nd * sizeof(*gd));
   memset(gdd, 0, 3*natom*nd * sizeof(*gdd));
+  if (gdv) memset(gdv, 0, 9*nd * sizeof(*gdv));
   memset(basedesc, 0, natom*Mdesc * sizeof(*basedesc));
 
   for (int i=0; i<natom; i++) {
@@ -1581,6 +1791,13 @@ void EAPOD::descriptors(double *gd, double *gdd, double *basedesc, double *x,
           gdd[1 + jm] -= bdd[1 + nm];
           gdd[2 + jm] -= bdd[2 + nm];
         }
+        // virial descriptors: gdv_ab += -rij_a * bdd_b
+        if (gdv) {
+          for (int n=0; n<Nj; n++)
+            for (int a=0; a<3; a++)
+              for (int b=0; b<3; b++)
+                gdv[3*a + b + 9*k] -= rij[a + 3*n]*bdd[b + 3*n + 3*Nj*m];
+        }
       }
 
     }
@@ -1588,12 +1805,14 @@ void EAPOD::descriptors(double *gd, double *gdd, double *basedesc, double *x,
 }
 
 void EAPOD::descriptors(double *gd, double *gdd, double *basedesc, double *probdesc, double *x,
-        int *atomtype, int *alist, int *jlist, int *pairnumsum, int natom)
+        int *atomtype, int *alist, int *jlist, int *pairnumsum, int natom, double *gdv)
 {
   memset(gd, 0, nCoeffAll * sizeof(*gd));
   memset(gdd, 0, 3*natom*nCoeffAll * sizeof(*gdd));
+  if (gdv) memset(gdv, 0, 9*nCoeffAll * sizeof(*gdv));
   memset(basedesc, 0, natom*Mdesc * sizeof(*basedesc));
   memset(probdesc, 0, natom*nClusters * sizeof(*probdesc));
+  std::vector<double> xij;
 
   for (int i=0; i<natom; i++) {
     int Nj = pairnumsum[i+1] - pairnumsum[i]; // # neighbors around atom i
@@ -1621,12 +1840,16 @@ void EAPOD::descriptors(double *gd, double *gdd, double *basedesc, double *probd
       // many-body descriptors
       peratombase_descriptors(bd, bdd, rij, &tmpmem[3*Nj], ti, tj, Nj);
 
+      // the environment descriptors below use tmpmem as scratch and overwrite rij
+      if (gdv) xij.assign(rij, rij + 3*Nj);
+
       // calculate multi-environment descriptors and their derivatives with respect to atom coordinates
       if (localeapod) peratomlocalenvironment_descriptors(pd, pdd, bd, bdd, tmpmem, ti[0], Nj);
       else            peratomenvironment_descriptors(pd, pdd, bd, bdd, tmpmem, ti[0], Nj);
 
       for (int j = 0; j < nClusters; j++) {
         probdesc[i + natom*j] = pd[j];
+        if (pd[j] == 0) continue;  // skip for moe-ea-pod
         for (int m=0; m<Mdesc; m++) {
           basedesc[i + natom*m] = bd[m];
           int k = nCoeffPerElement*ti[0] + nl1 + m + j*Mdesc; // increment by nl1 because of the one-body descriptor
@@ -1642,6 +1865,18 @@ void EAPOD::descriptors(double *gd, double *gdd, double *basedesc, double *probd
             gdd[0 + jm] -= bdd[0 + nm]*pd[j] + bd[m]*pdd[0 + nj];
             gdd[1 + jm] -= bdd[1 + nm]*pd[j] + bd[m]*pdd[1 + nj];
             gdd[2 + jm] -= bdd[2 + nm]*pd[j] + bd[m]*pdd[2 + nj];
+          }
+          // virial descriptors: gdv_ab += -rij_a * d(pd*bd)_b
+          if (gdv) {
+            for (int n=0; n<Nj; n++) {
+              int nm = 3*n + 3*Nj*m;
+              int nj = 3*n + 3*Nj*j;
+              for (int b=0; b<3; b++) {
+                double dpb = bdd[b + nm]*pd[j] + bd[m]*pdd[b + nj];
+                for (int a=0; a<3; a++)
+                  gdv[3*a + b + 9*k] -= xij[a + 3*n]*dpb;
+              }
+            }
           }
         }
       }
@@ -2052,24 +2287,6 @@ inline void EAPOD::cutoff_exp(double r, double invrmax, double e_v,
   dfcut = fcut * 3.0 * invrmax * y2 * y3 / (y4 * y5);
 }
 
-inline void EAPOD::cutoff_poly_sq(double r, double invrmax,
-                                  double &fcut, double &dfcut)
-{
-  double y = r * invrmax;
-  if (y >= 1.0) { fcut = 0.0; dfcut = 0.0; return; }
-  double dudy = 2.0 * y;
-
-  double u   = y * y;
-  double u2  = u * u;
-  double u3  = u2 * u;
-  double u4  = u2 * u2;
-  double u5  = u4 * u;
-  double omu = 1.0 - u;
-
-  fcut  = 1.0 - 10.0 * u3 + 15.0 * u4 - 6.0 * u5;
-  dfcut = -30.0 * invrmax * dudy * u2 * omu * omu;
-}
-
 inline void EAPOD::cutoff_hat(double r, double invrmax,
                                   double &fcut, double &dfcut)
 {
@@ -2126,7 +2343,6 @@ void EAPOD::radialbasis(double *rbf, double *drbf, double *rij, double **rin, do
     // cutoff choice
     double fcut, dfcut;
     cutoff_exp(r, invrmax, e_v, fcut, dfcut);
-    //cutoff_poly_sq(r, invrmax, fcut, dfcut);
     //cutoff_hat(r, invrmax, fcut, dfcut);
 
     // shared Bessel atom-constants
@@ -2826,7 +3042,6 @@ void EAPOD::snapshots(double *rbf, double *xij, double rinij, double rdiffij, in
     // cutoff choice
     double fcut, dfcut;
     cutoff_exp(r, invrmax, e_v, fcut, dfcut);
-    //cutoff_poly_sq(r, invrmax, fcut, dfcut);
     //cutoff_hat(r, invrmax, fcut, dfcut);
 
     double bf1 = bfac * fcut * invr;
@@ -2858,173 +3073,125 @@ void EAPOD::snapshots(double *rbf, double *xij, double rinij, double rdiffij, in
   }
 }
 
+// row-packed lower Cholesky factor (row r at offset r(r+1)/2): returns ||L^{-1} d||^2
+static inline double leverage(const double *Lp, const double *d, double *y, int M)
+{
+  double g = 0.0;
+  for (int r = 0, off = 0; r < M; off += ++r) {
+    double s = d[r];
+    for (int c = 0; c < r; c++) s -= Lp[off + c] * y[c];
+    y[r] = s / Lp[off + r];
+    g += y[r] * y[r];
+  }
+  return g;
+}
+
 /* ----------------------------------------------------------------------
-   Per-atom active-learning uncertainty quantities
-   out[0] = full atomic energy (one-body + blended many-body)  [eV]    (diagnostic)
-   out[1] = P-weighted committee std of E_k                    [eV]    (Method B, primary)
-   out[2] = uniform committee std over active clusters         [eV]    (Method B, variant)
-   out[3] = P-weighted committee std of F_k                    [eV/A]  (Method B, primary)
-   out[4] = uniform committee std over active clusters         [eV/A]  (Method B, variant)
-   out[5] = S = sum_k D_k                                      (Method A: U = 1/(S+eps))
-   out[6] = population-weighted density uncertainty 1/(sum_k D_k*n_k)   (Method C)
-   out[7] = pca (first principal component of the base descriptor)     (diagnostic)
-   out[8] = number of active clusters (double)                         (diagnostic)
-   'tm' scratch must hold >= 2*nClusters + nComponents doubles.
+   out[0] = E_i            blended atomic energy (== MD per-atom energy)
+   out[1] = sigmaE_hat     calibrated QBC energy disagreement
+   out[2] = sigmaF_hat     calibrated QBC per-pair force disagreement
+   out[3] = gamma_hat      sum_k P_k gamma_ik/gamma_ref,k  (-1 if no gram file)
+   out[4] = phi            gate-force magnitude || J (Proj U) ||
+   out[5] = eps_ext        latent-axis extrapolation (in units of end spacing)
+   out[6] = pca            latent coordinate (1st pca component)
+   out[7] = k*             nearest cluster
+   out[8] = ks             first active cluster
+   out[9] = kn             number of active clusters
 ------------------------------------------------------------------------- */
 void EAPOD::peratom_uncertainty(double *out, double *bd, double *bdd, int Nj, double *tm, int *ti)
 {
-  int typei = ti[0];
-  int nc   = nCoeffPerElement*typei;
-  int nct  = nComponents*typei;
-  int ncct = nClusters*nct;
-  double *proj = &Proj[Mdesc*nct];
-  double *invspan = &invPcaSpan[nct];
+  const int typei = ti[0];
+  const int K = nClusters, nC = nComponents;
+  int M = Mdesc, N = 3*Nj;
+  const int nc = nCoeffPerElement*typei;
+  const double *c0 = &coeff[1 + nc];
+  const double *cent = &Centroids[nC*K*typei];
+  const double *proj = &Proj[nC*M*typei];
 
-  // reduce bdd (N x Mdesc, column-major, N=3*Nj) to net force on atom i:
-  // G[d + 3*m] = sum_p bdd[(3*p+d) + N*m]   (sum over neighbor pairs p)
-  int N = 3 * Nj;
-  double *G  = &tm[2 * nClusters + nComponents];        // 3*Mdesc
-  double *Fk = &tm[2 * nClusters + nComponents + 3 * Mdesc]; // 3*nClusters
-  for (int m = 0; m < Mdesc; m++) {
-    double gx = 0.0, gy = 0.0, gz = 0.0;
-    double *col = &bdd[N * m];
-    for (int p = 0; p < Nj; p++) { gx += col[3*p]; gy += col[3*p+1]; gz += col[3*p+2]; }
-    G[0 + 3*m] = gx; G[1 + 3*m] = gy; G[2 + 3*m] = gz;
-  }
+  int o[9];
+  uq_offsets(o, Nj);
+  double *pca = tm + o[0], *U = tm + o[1], *P = tm + o[2], *dP = tm + o[3];
+  double *dc = tm + o[4], *F = tm + o[5], *v = tm + o[6], *y = tm + o[7];
+  int *win = uqwin.data();
 
-  double *D  = &tm[0];           // nClusters
-  double *Ek = &tm[nClusters];   // nClusters
-  double *pca = &tm[2*nClusters];   // nComponents
+  uq_pca(pca, bd, typei);
 
-  double S_density = 0.0;
-  double S_pop = 0.0;    // occupancy-weighted density: sum_k D_k * n_k (training population)
-  double U = 0.0;
-  double U_pop = 0.0;
+  // (1) gate == MD path: blended energy and gate force coefficient U = dE/dpca
+  int ks;
+  const int kn = uq_gate(P, dP, pca, typei, ks);
   double Ebar = 0.0;
-
-  int ks = 0;
-  int ke = nClusters;
-  int kn = ke - ks;
-
-  for (int c = 0; c < nComponents; c++) {
-    double s = 0.0;
-    for (int m = 0; m < Mdesc; m++) s += proj[c + nComponents * m] * bd[m];
-    pca[c] = s;
-  }
-  double pca0 = pca[0];
-
-  if (localeapod) { // local EA-POD
-    double *ledges = &leftClusterEdges[ncct];
-    double *redges = &rightClusterEdges[ncct];
-
-    find_active_clusters(pca0, ledges, redges, nClusters, nMaxActiveClusters, ks, ke);
-    kn = ke - ks;
-    ncct += ks;
-
-    double *cent     = &Centroids[ncct];
-    double *invlcut2 = &invLeftClusterRcut2[ncct];
-    double *invrcut2 = &invRightClusterRcut2[ncct];
-    double invspan0 = invspan[0];
-    int *occ = (clusterOccupancy != nullptr) ? &clusterOccupancy[ncct] : nullptr;
-
-    double fcut, dfcut;
-    for (int k = 0; k < kn; k++) {
-      double pc = pca0 - cent[k];
-      double inv_rcut2 = (pc >= 0.0) ? invrcut2[k] : invlcut2[k];
-      cluster_cutoff_hat(pc, inv_rcut2, fcut, dfcut);
-      double pcn = pc * invspan0;
-      double Dk = fcut / (pcn * pcn + 1e-20);
-      D[k] = Dk;
-      S_density += Dk;
-      if (occ != nullptr) S_pop += Dk * occ[k];
-    }
-  } else { // EA-POD
-    double *cent = &Centroids[ncct];
-    int *occ = (clusterOccupancy != nullptr) ? &clusterOccupancy[nClusters * typei] : nullptr;
-    for (int k = 0; k < kn; k++) {
-      double s = 0.0;
-      for (int c = 0; c < nComponents; c++) {
-        double d = (pca[c] - cent[c + k * nComponents]) * invspan[c];
-        s += d * d;
-      }
-      double Dk = 1.0 / (s + 1e-20);
-      D[k] = Dk;
-      S_density += Dk;
-      if (occ != nullptr) S_pop += Dk * occ[k];
-    }
-  }
-  U = (S_density > 0.0) ? 1.0 / S_density : 0.0;
-  U_pop = (S_pop > 0.0) ? 1.0 / S_pop : U;
-
-  double *ceffs = &coeff[1 + ks * Mdesc + nc];
-
+  for (int n = 0; n < nC; n++) U[n] = 0.0;
   for (int k = 0; k < kn; k++) {
+    const double *ck = c0 + (size_t) (ks + k)*M;
     double e = 0.0;
-    double fx = 0.0, fy = 0.0, fz = 0.0;
-    for (int m = 0; m < Mdesc; m++) {
-      double c = ceffs[m + k * Mdesc];
-      e  += c * bd[m];
-      fx += c * G[0 + 3*m];
-      fy += c * G[1 + 3*m];
-      fz += c * G[2 + 3*m];
+    for (int j = 0; j < M; j++) e += ck[j] * bd[j];
+    Ebar += P[k] * e;
+    for (int n = 0; n < nC; n++) U[n] += e * dP[k + kn*n];
+  }
+
+  // (2) calibrated QBC on the gate-independent window
+  const int kstar = uq_window(win, pca, typei);
+  double sE2, sF2;
+  uq_committee(sE2, sF2, bd, bdd, N, win, typei, dc, F);
+  double sigE = sqrt(sE2), sigF = sqrt(sF2);
+  if (uqref) {
+    const double *ref = &uqref[3*(typei*K + kstar)];
+    sigE /= ref[1];
+    sigF /= ref[2];
+  }
+
+  // (3) per-expert extrapolation grade over the gate support
+  double gam = -1.0;
+  if (Lgram) {
+    const size_t npack = (size_t) M*(M+1)/2;
+    gam = 0.0;
+    for (int k = 0; k < kn; k++) {
+      if (P[k] < 1e-6) continue;      // negligible gate weight
+      const int g = typei*K + ks + k;
+      gam += P[k] * leverage(&Lgram[(size_t) g*npack], bd, y, M) / uqref[3*g];
     }
-    Ek[k] = e;
-    Fk[3*k] = fx; Fk[3*k+1] = fy; Fk[3*k+2] = fz;
-    Ebar += (D[k] * U) * e;
   }
 
-  // committee variances (weighted and uniform over the active window)
-  // Energy:
-  double varP = 0.0, meanU = 0.0;
-  for (int k = 0; k < kn; k++) {
-    double Pk = D[k] * U;
-    double Ekk = Ek[k];
-    meanU += Ekk;
-    varP  += Pk * (Ekk - Ebar) * (Ekk - Ebar);
+  // (4a) latent-axis extrapolation
+  double ext = 0.0;
+  if (nC == 1) {
+    const double p = pca[0];
+    if (p < cent[0])        ext = (cent[0] - p) / MAX(cent[1] - cent[0], 1e-20);
+    else if (p > cent[K-1]) ext = (p - cent[K-1]) / MAX(cent[K-1] - cent[K-2], 1e-20);
+  } else {
+    for (int n = 0; n < nC; n++) {
+      double lo = cent[n], hi = cent[n];
+      for (int k = 1; k < K; k++) { lo = MIN(lo, cent[n + nC*k]); hi = MAX(hi, cent[n + nC*k]); }
+      const double dl = MAX((hi - lo)/(K - 1), 1e-20);
+      ext = MAX(ext, MAX(0.0, MAX(lo - pca[n], pca[n] - hi)) / dl);
+    }
   }
-  meanU /= kn;
-  double varU = 0.0;
-  for (int k = 0; k < kn; k++) varU += (Ek[k] - meanU) * (Ek[k] - meanU);
-  varU /= kn;
 
-  // Force (RMS vector deviation across clusters)
-  double Fbar[3] = {0.0, 0.0, 0.0};
-  for (int k = 0; k < kn; k++) {
-    double Pk = D[k] * U;
-    Fbar[0] += Pk * Fk[3*k];
-    Fbar[1] += Pk * Fk[3*k+1];
-    Fbar[2] += Pk * Fk[3*k+2];
+  // (4b) gate-force magnitude phi = || bdd * (Proj U) ||   (F reused as N-vector)
+  for (int j = 0; j < M; j++) {
+    double s = 0.0;
+    for (int n = 0; n < nC; n++) s += proj[n + nC*j] * U[n];
+    v[j] = s;
   }
-  double FmeanU[3] = {0.0, 0.0, 0.0};
-  for (int k = 0; k < kn; k++) {
-    FmeanU[0] += Fk[3*k];
-    FmeanU[1] += Fk[3*k+1];
-    FmeanU[2] += Fk[3*k+2];
-  }
-  FmeanU[0] /= kn;
-  FmeanU[1] /= kn;
-  FmeanU[2] /= kn;
-
-  double varFP = 0.0, varFU = 0.0;
-  for (int k = 0; k < kn; k++) {
-    double Pk = D[k] * U;
-    double dx = Fk[3*k]-Fbar[0], dy = Fk[3*k+1]-Fbar[1], dz = Fk[3*k+2]-Fbar[2];
-    varFP += Pk * (dx*dx + dy*dy + dz*dz);
-    double ux = Fk[3*k]-FmeanU[0], uy = Fk[3*k+1]-FmeanU[1], uz = Fk[3*k+2]-FmeanU[2];
-    varFU += (ux*ux + uy*uy + uz*uz);
-  }
-  varFU /= kn;
+  char chn = 'N';
+  double one = 1.0, zero = 0.0;
+  int inc1 = 1;
+  DGEMV(&chn, &N, &M, &one, bdd, &N, v, &inc1, &zero, F, &inc1);
+  double phi = 0.0;
+  for (int q = 0; q < N; q++) phi += F[q]*F[q];
 
   out[0] = coeff[nc] + Ebar;
-  out[1] = sqrt(varP);
-  out[2] = sqrt(varU);
-  out[3] = sqrt(varFP);
-  out[4] = sqrt(varFU);
-  out[5] = U;
-  out[6] = U_pop;
-  out[7] = pca0;
-  out[8] = (double) kn;
+  out[1] = sigE;
+  out[2] = sigF;
+  out[3] = gam;
+  out[4] = sqrt(phi);
+  out[5] = ext;
+  out[6] = pca[0];
+  out[7] = kstar;
+  out[8] = ks;
+  out[9] = kn;
 }
+
 
 /**
  * @brief Estimate the amount of memory needed for training and compute/pod commands.
@@ -3068,7 +3235,7 @@ int EAPOD::estimate_temp_memory(int Nj)
   ndblmem = nmax1 + nmax2 + nmax3 + nmax4 + MAX(nmax5, nmax6);
 
   int eatmpmem = nComponents;
-  if (localeapod) eatmpmem += nMaxActiveClusters*(4*nComponents + nMaxActiveClusters + 2*Mdesc);
+  if (localeapod) eatmpmem += 2*nMaxActiveClusters;
   else if (eapod) eatmpmem += nClusters*(1 + nComponents + nClusters + 2*Mdesc);
 
   int nmax9 = 6*Nj + eatmpmem;
@@ -3247,8 +3414,9 @@ void EAPOD::calculateClusterEdges(int nClusters, double nActiveClusters, int nCo
     double *centroids = &Centroids[nComponents*nClusters*elem];
     double *ledges = &leftClusterEdges[nComponents*nClusters*elem];
     double *redges = &rightClusterEdges[nComponents*nClusters*elem];
-    double *invlc2 = &invLeftClusterRcut2[nComponents*nClusters*elem];
-    double *invrc2 = &invRightClusterRcut2[nComponents*nClusters*elem];
+    double *invlc = &invLeftClusterRcut[nComponents*nClusters*elem];
+    double *invrc = &invRightClusterRcut[nComponents*nClusters*elem];
+    double *kpar = &clusterKernelPar[nComponents*nClusters*elem];
 
     std::vector<double> dist(nClusters-1);
     for (int k = 0; k < nClusters-1; k++) {
@@ -3262,7 +3430,7 @@ void EAPOD::calculateClusterEdges(int nClusters, double nActiveClusters, int nCo
       }
       double lrcut = lsum + fac * dist[(k - l - 1) > 0 ? (k - l - 1) : 0];
       ledges[k] = centroids[k] - lrcut;
-      invlc2[k] = 1.0 / (lrcut * lrcut);
+      invlc[k] = 1.0 / lrcut;
     }
     // Calculate right edge positions of clusters
     for (int k = 0; k < nClusters-1; k++) {
@@ -3272,61 +3440,194 @@ void EAPOD::calculateClusterEdges(int nClusters, double nActiveClusters, int nCo
       }
       double rrcut = rsum + fac * dist[(k + l < nClusters-1) ? (k + l) : (nClusters-2)];
       redges[k] = centroids[k] + rrcut;
-      invrc2[k] = 1.0 / (rrcut * rrcut);
+      invrc[k] = 1.0 / rrcut;
     }
 
     double infty = std::numeric_limits<double>::infinity();
     ledges[0] = -infty;
     redges[nClusters-1] = infty;
-    invlc2[0] = 0.0;
-    invrc2[nClusters-1] = 0.0;
-  }
-}
+    invlc[0] = 0.0;
+    invrc[nClusters-1] = 0.0;
 
-// precomputes: 1 / span (max centroid[j,Z] - min centroid[j,Z])
-// per-element, per-component normalization to [0,1]
-void EAPOD::calculatePcaSpan()
-{
-  for (int elem = 0; elem < nelements; elem++) {
-    double *centroids = &Centroids[nComponents*nClusters*elem];
-    double *invspan   = &invPcaSpan[nComponents*elem];
-    for (int c = 0; c < nComponents; c++) {
-      double cmin = centroids[c];
-      double cmax = centroids[c];
-      for (int j = 1; j < nClusters; j++) {
-        double v = centroids[c + j*nComponents];
-        if (v < cmin) cmin = v;
-        if (v > cmax) cmax = v;
+    if (clusterKernelType == 1) {
+      // symmetric Gaussian, sigma_k = alpha * sqrt(lr_k rr_k)
+      double rmax = 1.0;
+      for (int k = 0; k < nClusters; k++) {
+        double r2;
+        if (nClusters == 1) r2 = 0.0;
+        else if (k == 0) r2 = 1.0 / (invrc[k] * invrc[k]);
+        else if (k == nClusters-1) r2 = 1.0 / (invlc[k] * invlc[k]);
+        else {
+          r2 = 1.0 / (invlc[k] * invrc[k]);
+          const double q = invlc[k] / invrc[k];
+          rmax = MAX(rmax, MAX(q, 1.0 / q));
+        }
+        kpar[k] = (r2 > 0.0) ? 0.5 / (clusterAlpha * clusterAlpha * r2) : 0.0;
       }
-      double span = cmax - cmin;
-      invspan[c] = (span > 0.0) ? 1.0 / span : 1.0;
+      if (comm->me == 0)
+        utils::logmesg(lmp, "element {}: Gaussian cluster kernel, max r+/r- = {:.4g}\n", elem + 1, rmax);
+    } else {
+      // softening length beta*h_k
+      for (int k = 0; k < nClusters; k++) {
+        double h = 0.0;
+        if (k == 0) h = dist[0];
+        else if (k == nClusters-1) h = dist[nClusters-2];
+        else h = 0.5 * (dist[k-1] + dist[k]);
+        double epsk = clusterBeta * h;
+        kpar[k] = MAX(epsk * epsk, 1e-20);
+      }
     }
   }
+  if (gateType == 1) build_bspline_gate();
 }
 
-inline void EAPOD::cluster_cutoff_hat_train(double u, double &fcut, double &dfcut_du)
+// UQ scratch layout
+void EAPOD::uq_offsets(int *o, int Nj) const
 {
-  constexpr int p = 2;
-  constexpr int q = 4;
-  constexpr int pq = -p * q;
-
-  double up_m1 = powint(u, p - 1);
-  double up    = up_m1 * u;
-  double v     = 1.0 - up;
-  double v_qm1 = powint(v, q - 1);
-
-  fcut     = v_qm1 * v;
-  dfcut_du = pq * up_m1 * v_qm1;
+  const int KW = localeapod ? nMaxActiveClusters : nClusters;   // max gate support
+  const int m = ncommittee;
+  o[0] = 0;                        // pca  [nComponents]
+  o[1] = o[0] + nComponents;       // U    [nComponents]  dE/dpca
+  o[2] = o[1] + nComponents;       // P    [KW]
+  o[3] = o[2] + KW;                // dP   [KW*nComponents]
+  o[4] = o[3] + KW*nComponents;    // dc   [Mdesc*m]   c_k - cbar
+  o[5] = o[4] + Mdesc*m;           // F    [3*Nj*m]    J*(c_k - cbar)
+  o[6] = o[5] + 3*Nj*m;            // v    [Mdesc]     Pi*U
+  o[7] = o[6] + Mdesc;             // y    [Mdesc]     triangular-solve work
+  o[8] = o[7] + Mdesc;
 }
 
-inline void EAPOD::cluster_cutoff_poly_sq_train(double u, double &fcut, double &dfcut)
+int EAPOD::uq_scratch_size(int Nj) const
 {
-  double u2 = u * u;
-  double omu = 1.0 - u;
+  int o[9];
+  uq_offsets(o, Nj);
+  return o[8];
+}
 
-  // fcut(u) = 1 - 10 * u3 + 15 * u4 - 6 * u5;
-  fcut = 1.0 - u2 * u * (10.0 - u * (15.0 - 6.0 * u));
-  dfcut = -30.0 * u2 * omu * omu;
+double *EAPOD::uq_scratch(int Nj)
+{
+  const size_t n = uq_scratch_size(Nj);
+  if (uqbuf.size() < n) uqbuf.resize(n);
+  if ((int) uqwin.size() < ncommittee) uqwin.resize(ncommittee);
+  return uqbuf.data();
+}
+
+void EAPOD::uq_pca(double *pca, const double *bd, int typei) const
+{
+  const double *proj = &Proj[nComponents*Mdesc*typei];
+  for (int n = 0; n < nComponents; n++) {
+    double s = 0.0;
+    for (int m = 0; m < Mdesc; m++) s += proj[n + nComponents*m] * bd[m];
+    pca[n] = s;
+  }
+}
+
+// gate weights: P[k], dP[k + kn*n] = dP_k/dpca_n
+// for clusters ks..ks+kn-1
+int EAPOD::uq_gate(double *P, double *dP, const double *pca, int typei, int &ks)
+{
+  const int K = nClusters, nC = nComponents;
+  const int ncct = nC*K*typei;
+  const double *cent = &Centroids[ncct];
+
+  if (localeapod) return local_gate(pca[0], typei, P, dP, ks);
+
+  // global EA-POD == peratom_environment_descriptors (unnormalized distances)
+  // the row of the cluster r of largest weight without cancelling terms, as in local_gate()
+  ks = 0;
+  double S = 0.0;
+  int kr = 0;
+  for (int k = 0; k < K; k++) {
+    double s = 1e-20;
+    for (int n = 0; n < nC; n++) { double d = pca[n] - cent[n + nC*k]; s += d*d; }
+    const double D = 1.0 / s;
+    P[k] = D;
+    S += D;
+    if (D > P[kr]) kr = k;
+    for (int n = 0; n < nC; n++) dP[k + K*n] = -2.0 * (pca[n] - cent[n + nC*k]) * D * D;
+  }
+  const double invS = 1.0 / S;
+  double Qr = 0.0;
+  for (int k = 0; k < K; k++) {
+    P[k] *= invS;
+    if (k != kr) Qr += P[k];
+  }
+  for (int n = 0; n < nC; n++) {
+    double *g = &dP[K*n];
+    double dSr = 0.0;
+    for (int k = 0; k < K; k++)
+      if (k != kr) dSr += g[k];
+    const double dS = dSr + g[kr];
+    for (int k = 0; k < K; k++)
+      g[k] = (k == kr) ? (g[kr]*Qr - P[kr]*dSr) * invS : (g[k] - P[k]*dS) * invS;
+  }
+  return K;
+}
+
+// committee window: the m centroids nearest to pca, independent of the gate
+// win[0] = nearest cluster k*
+int EAPOD::uq_window(int *win, const double *pca, int typei) const
+{
+  const int K = nClusters, m = ncommittee, nC = nComponents;
+  const double *cent = &Centroids[nC*K*typei];
+  if (nC == 1) {      // sorted 1-D centroids: contiguous window
+    const double p = pca[0];
+    int r = (int) (std::lower_bound(cent, cent + K, p) - cent);
+    int l = r - 1;
+    for (int w = 0; w < m; w++) {
+      if ((r >= K) || ((l >= 0) && (p - cent[l] <= cent[r] - p))) win[w] = l--;
+      else win[w] = r++;
+    }
+  } else {            // general case (global EA-POD, nComponents > 1): O(K m^2), K small
+    for (int w = 0; w < m; w++) {
+      double dmin = 1e300;
+      int kmin = 0;
+      for (int k = 0; k < K; k++) {
+        bool used = false;
+        for (int u = 0; u < w; u++) if (win[u] == k) { used = true; break; }
+        if (used) continue;
+        double s = 0.0;
+        for (int n = 0; n < nC; n++) { double d = pca[n] - cent[n + nC*k]; s += d*d; }
+        if (s < dmin) { dmin = s; kmin = k; }
+      }
+      win[w] = kmin;
+    }
+  }
+  return win[0];
+}
+
+// sigma_E^2 = 1/m sum_k [(c_k - cbar).D]^2
+// sigma_F^2 = 1/m sum_k sum_j ||J_ij (c_k - cbar)||^2 = ||bdd*dc||_F^2 / m
+void EAPOD::uq_committee(double &sE2, double &sF2, double *bd, double *bdd, int N,
+                         const int *win, int typei, double *dc, double *F)
+{
+  int M = Mdesc, m = ncommittee;
+  const double *c0 = &coeff[1 + nCoeffPerElement*typei];
+  const double invm = 1.0 / m;
+
+  for (int w = 0; w < m; w++)
+    memcpy(&dc[(size_t) M*w], c0 + (size_t) M*win[w], M*sizeof(double));
+  for (int j = 0; j < M; j++) {
+    double s = 0.0;
+    for (int w = 0; w < m; w++) s += dc[j + M*w];
+    s *= invm;
+    for (int w = 0; w < m; w++) dc[j + M*w] -= s;
+  }
+
+  sE2 = 0.0;
+  for (int w = 0; w < m; w++) {
+    double e = 0.0;
+    for (int j = 0; j < M; j++) e += dc[j + M*w] * bd[j];
+    sE2 += e*e;
+  }
+  sE2 *= invm;
+
+  char chn = 'N';
+  double one = 1.0, zero = 0.0;
+  DGEMM(&chn, &chn, &N, &m, &M, &one, bdd, &N, dc, &M, &zero, F, &N);
+  double s = 0.0;
+  for (int q = 0; q < N*m; q++) s += F[q]*F[q];
+  sF2 = s * invm;
 }
 
 // derivatives of the cluster weights P_k = D_k / sum D with respect to the PCA coordinates:
@@ -3355,129 +3656,34 @@ void EAPOD::cluster_weight_derivatives(double *dP_dpca, const double *dD_dpca, c
   }
 }
 
+// dP_k/dR = dP_k/dpca dB/dR Proj, with nComponents == 1
 void EAPOD::peratomlocalenvironment_descriptors(double *P, double *dP_dR, double *B, double *dB_dR, double *tmp, int elem, int nNeighbors)
 {
-  memset(P, 0, nClusters * sizeof(*P));
-  memset(dP_dR, 0, 3*nNeighbors*nClusters * sizeof(*dP_dR));
-
-  const int ncde = nComponents*Mdesc*elem;
-  const int ncce = nComponents*nClusters*elem;
-
-  double *ProjMat = &Proj[ncde];
-  double *centroids = &Centroids[ncce];
-
-  double *invlcut2 = &invLeftClusterRcut2[ncce];
-  double *invrcut2 = &invRightClusterRcut2[ncce];
-  double *ledges = &leftClusterEdges[ncce];
-  double *redges = &rightClusterEdges[ncce];
-
-  // tmp memory treated for the nComponent dimensional PCA (general case)
-  // Local EA-POD currently only supports nComponents==1 (enforced at init)
-  const int nActClsCp = nMaxActiveClusters*nComponents;
-  const int ntmpmem = nComponents + nMaxActiveClusters*(4*nComponents + nMaxActiveClusters + 2*Mdesc);
-  memset(tmp, 0, ntmpmem * sizeof(*tmp));
-
-  double *pca = &tmp[0];
-  double *D = &tmp[nComponents];
-  double *clusterFcut = &tmp[nComponents + nActClsCp];
-  double *clusterDFcut = &tmp[nComponents + 2*nActClsCp];
-  double *dD_dpca = &tmp[nComponents + 3*nActClsCp];
-  double *dD_dB = &tmp[nComponents + 4*nActClsCp + nMaxActiveClusters*nMaxActiveClusters];
-  double *dP_dB = &tmp[nComponents + 4*nActClsCp + nMaxActiveClusters*nMaxActiveClusters + nMaxActiveClusters*Mdesc];
-
-  // calculate pca descriptors
-  for (int k = 0; k < nComponents; k++) {
-    double sum = 0.0;
-    for (int m = 0; m < Mdesc; m++) {
-      sum += ProjMat[k + nComponents*m] * B[m];
-    }
-    pca[k] = sum;
-  }
-
-  int ks = 0;
-  int ke = nClusters;
-  find_active_clusters(pca[0], ledges, redges, nClusters, nMaxActiveClusters, ks, ke);
-  int kn = ke - ks;
-
-  // Cluster soft membership and dD/dpca
-  double fcut, dfcut_du;  // fcut and dfcut/dpca[n]
-  for (int j = 0; j < kn; j++) {
-    double inv_rcut2 = 0.0;
-    if      (pca[0] >= centroids[0 + (j+ks)*nComponents]) inv_rcut2 = invrcut2[0 + (j+ks)*nComponents];
-    else if (pca[0] < centroids[0 + (j+ks)*nComponents]) inv_rcut2 = invlcut2[0 + (j+ks)*nComponents];
-
-    double s2 = 0.0;
-    for (int n = 0; n < nComponents; n++) {
-      double pc = pca[n] - centroids[n + (j+ks)*nComponents];
-      s2 += pc * pc;
-    }
-    double u = s2 * inv_rcut2;
-
-    // cluster cutoff choice
-    cluster_cutoff_hat_train(u, fcut, dfcut_du);
-    //cluster_cutoff_poly_sq_train(u, fcut, dfcut_du);
-
-    // guards for training
-    if (std::abs(u - 1.0) <= 1e-4) {
-      fcut = 0.0;
-      dfcut_du = 0.0;
-    }
-
-    if (u <= 1e-4) {
-      fcut = 1.0;
-      dfcut_du = 0.0;
-    }
-
-    // dfcut/dpca[n] = (df/du) * (du/dpca[n])
-    clusterFcut[j] = fcut;
-    for (int n = 0; n < nComponents; n++) {
-      double pc = pca[n] - centroids[n + (j+ks)*nComponents];
-      double du_dpc = 2.0 * pc * inv_rcut2;
-      clusterDFcut[j + n*kn] = dfcut_du * du_dpc;
-    }
-    D[j] = s2 + 1e-20; // fix for zero distances
-  }
-
-  for (int j = 0; j < kn; j++) {
-    D[j] = 1.0 / D[j];
-  }
-
-  // dD/dpca[n] = dfcut/dpca[n] * D_inv  +  fcut * dD_inv/dpca[n]
-  for (int j = 0; j < kn; j++) {
-    for (int n = 0; n < nComponents; n++) {
-      double pc         = pca[n] - centroids[n + (j+ks)*nComponents];
-      double dDinv_dpca = -2.0 * pc * D[j] * D[j];
-      double dfcut_dpca = clusterDFcut[j + n*kn];
-
-      dD_dpca[j + n*kn] = dfcut_dpca * D[j] + clusterFcut[j] * dDinv_dpca;
-    }
-  }
-
-  double sumD = 0.0;
-  for (int j = 0; j < kn; j++) {
-    D[j] *= clusterFcut[j];
-    sumD += D[j];
-  }
-
-  double S1 = 1.0 / sumD;
-  for (int j = 0; j < kn; j++) {
-    P[j+ks] = D[j] * S1;
-  }
-
-  // dP/dpca, stored in dD_dB (kn*nComponents <= kn*Mdesc)
-  double *dP_dpca = dD_dB;
-  cluster_weight_derivatives(dP_dpca, dD_dpca, &P[ks], D, S1, kn);
-
-  // calculate dP_dB = dP_dpca * Proj, which are derivatives of probabilities with respect to local descriptors
-  char chn = 'N';
-  char cht = 'T';
-  double alpha = 1.0, beta = 0.0;
-  DGEMM(&chn, &chn, &kn, &Mdesc, &nComponents, &alpha, dP_dpca, &kn, ProjMat, &nComponents, &beta, dP_dB, &kn);
-
-  // calculate dP_dR = dB_dR * dP_dB , which are derivatives of probabilities with respect to atomic coordinates
   int N = 3*nNeighbors;
-  DGEMM(&chn, &cht, &N, &kn, &Mdesc, &alpha, dB_dR, &N, dP_dB, &kn, &beta, &dP_dR[N * ks], &N);
+  memset(P, 0, nClusters * sizeof(*P));
+  memset(dP_dR, 0, N*nClusters * sizeof(*dP_dR));
 
+  double *proj = &Proj[Mdesc*elem];
+  double pca = 0.0;
+  for (int m = 0; m < Mdesc; m++) pca += proj[m] * B[m];
+
+  double *Pa = &tmp[0];
+  double *dPa = &tmp[nMaxActiveClusters];
+  int ks;
+  const int kn = local_gate(pca, elem, Pa, dPa, ks);
+  for (int k = 0; k < kn; k++) P[ks + k] = Pa[k];
+
+  // g = dB_dR Proj goes into the column of cluster ks, then is scaled into each active column
+  double *g = &dP_dR[N*ks];
+  char chn = 'N';
+  int inc1 = 1;
+  double one = 1.0, zero = 0.0;
+  DGEMV(&chn, &N, &Mdesc, &one, dB_dR, &N, proj, &inc1, &zero, g, &inc1);
+  for (int k = 1; k < kn; k++) {
+    double *col = &dP_dR[N*(ks + k)];
+    for (int i = 0; i < N; i++) col[i] = dPa[k] * g[i];
+  }
+  for (int i = 0; i < N; i++) g[i] *= dPa[0];
 }
 
 void EAPOD::peratomenvironment_descriptors(double *P, double *dP_dR, double *B, double *dB_dR, double *tmp, int elem, int nNeighbors)
@@ -3534,6 +3740,66 @@ void EAPOD::peratomenvironment_descriptors(double *P, double *dP_dR, double *B, 
   // calculate dP_dR = dB_dR * dP_dB , which are derivatives of probabilities with respect to atomic coordinates
   int N = 3*nNeighbors;
   DGEMM(&chn, &cht, &N, &nClusters, &Mdesc, &alpha, dB_dR, &N, dP_dB, &nClusters, &beta, dP_dR, &N);
+}
+
+// pass 1: Gram[g] += P_k (D D^T + wF J^T J);  val[2i] = sigmaE, val[2i+1] = sigmaF
+// pass 2: val[i] = gamma_{i,k*} (needs Lgram);  grp[i] = elem*K + k*  (-1: no neighbors)
+void EAPOD::uq_training(double *Gram, double *val, int *grp, double *x, int *atomtype,
+                        int *alist, int *jlist, int *pairnumsum, int natom, int pass)
+{
+  int M = Mdesc, ione = 1;
+  const size_t MM = (size_t) M*M, npack = (size_t) M*(M+1)/2;
+  char chu = 'U', chn = 'N', cht = 'T';
+  double one = 1.0;
+
+  for (int i = 0; i < natom; i++) {
+    grp[i] = -1;
+    int Nj = pairnumsum[i+1] - pairnumsum[i];
+    if (Nj == 0) continue;
+    if (Nj > Njmax) {
+      Njmax = Nj;
+      free_temp_memory();
+      allocate_temp_memory(Njmax);
+    }
+
+    double *rij = &tmpmem[0];
+    int *ai = &tmpint[0], *aj = &tmpint[Nj], *ti = &tmpint[2*Nj], *tj = &tmpint[3*Nj];
+    myneighbors(rij, x, ai, aj, ti, tj, jlist, pairnumsum, atomtype, alist, i);
+    peratombase_descriptors(bd, bdd, rij, &tmpmem[3*Nj], ti, tj, Nj);
+
+    const int typei = ti[0];
+    int N = 3*Nj;
+    double *tm = uq_scratch(Nj);
+    int o[9];
+    uq_offsets(o, Nj);
+    double *pca = tm + o[0], *P = tm + o[2], *dP = tm + o[3];
+    double *dc = tm + o[4], *F = tm + o[5], *y = tm + o[7];
+
+    uq_pca(pca, bd, typei);
+    const int kstar = uq_window(uqwin.data(), pca, typei);
+    grp[i] = typei*nClusters + kstar;
+
+    if (pass == 1) {
+      int ks;
+      const int kn = uq_gate(P, dP, pca, typei, ks);
+      for (int k = 0; k < kn; k++) {
+        if (P[k] <= 0.0) continue;
+        double *G = &Gram[(size_t) (typei*nClusters + ks + k)*MM];
+        double a = P[k];
+        DSYRK(&chu, &chn, &M, &ione, &a, bd, &M, &one, G, &M);     // G += P D D^T
+        if (uq_wF > 0.0) {
+          double aw = uq_wF * a;
+          DSYRK(&chu, &cht, &M, &N, &aw, bdd, &N, &one, G, &M);    // G += wF P sum_j J^T J
+        }
+      }
+      double sE2, sF2;
+      uq_committee(sE2, sF2, bd, bdd, N, uqwin.data(), typei, dc, F);
+      val[2*i] = sqrt(sE2);
+      val[2*i+1] = sqrt(sF2);
+    } else {
+      val[i] = leverage(&Lgram[(size_t) grp[i]*npack], bd, y, M);
+    }
+  }
 }
 
 inline int EAPOD::binom(int n, int k) {

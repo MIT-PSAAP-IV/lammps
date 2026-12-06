@@ -47,10 +47,7 @@ static constexpr int GPU_CONCURRENCY_DIV = 1;
 static constexpr int POD_MAX_NRBF  = 8;   // max nrbf3 held in registers
 static constexpr int POD_MAX_NELEM = 2;   // max nelements in the fused sum
 static constexpr int POD_MAX_DEG   = 4;   // max monomial degree (P3)
-
-// true : allbody_forces handles force calculations, tallying: forces, virial
-// false: allbody_forces writes fij, tallyforce() does the atomics (original, for benchmarking)
-static constexpr bool POD_FUSE_FORCE_TALLY = true;
+static constexpr int POD_MAX_ACT_CLS = 8; // max active clusters
 
 // monomial direction table: 0 -> 1, 1 -> u, 2 -> v, 3 -> w
 KOKKOS_FORCEINLINE_FUNCTION
@@ -249,6 +246,18 @@ inline void pod_dispatch_int(int v, F &&f)
     else pod_dispatch_int<Lo + 1, Hi>(v, f);
   }
 }
+
+/* ----------------------------------------------------------------------
+   run a (j, EV_FLOAT&) kernel body without a reduction: the dummy
+   accumulator is dead after inlining, so the global-virial code is removed
+------------------------------------------------------------------------- */
+
+template<class Body>
+struct PODNoReduce {
+  Body body;
+  KOKKOS_INLINE_FUNCTION
+  void operator()(const int j) const { EV_FLOAT ev; body(j, ev); }
+};
 
 /* ---------------------------------------------------------------------- */
 
@@ -623,9 +632,6 @@ void PairPODKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
       if (pairs_fused) nij = exact_pairs(gi1);
       tallyforce(fij, ai, aj, nij);
       if (vflag) tallystress(fij, rr, rhat, ai, aj, nij);
-    } else if (!POD_FUSE_FORCE_TALLY) {
-      if (pairs_fused) nij = exact_pairs(gi1);
-      tallyforce(fij, ai, aj, nij);    // benchmarking variant of allbody_forces()
     }
   }
 
@@ -699,15 +705,14 @@ void PairPODKokkos<DeviceType>::copy_from_pod_class(EAPOD *podptr)
   localeapod = podptr->localeapod; // boolean for local ea-pod method
   nActiveClusters = static_cast<KK_FLOAT>(podptr->nActiveClusters); // average number of active clusters
   nMaxActiveClusters = podptr->nMaxActiveClusters; // max number of active clusters
+  clusterCutoffType = podptr->clusterCutoffType;
+  clusterKernelType = podptr->clusterKernelType;
+  gateType = podptr->gateType;
   use_hermite   = podptr->use_hermite;
   nhermite_bins = podptr->nhermite_bins;
   use_bspline   = podptr->use_bspline;
   bs_ileft = podptr->bs_ileft;
   bs_nb = podptr->bs_nb;
-  //hat_p = podptr->hat_p;    // order of hat basis function
-  //hat_q = podptr->hat_q;    // order of hat function
-  //hat_q1 = podptr->hat_q1;    // order-1 of hat function
-  //hat_pq = podptr->hat_pq;
 
   // the size limits of the portable radial-angular and force kernels (POD_MAX_*) are
   // checked where those kernels are used, since the native HIP kernels have none
@@ -783,9 +788,11 @@ void PairPODKokkos<DeviceType>::copy_from_pod_class(EAPOD *podptr)
     Kokkos::deep_copy(bessel_pi_inv_t1, h_pi_inv_t1);
     Kokkos::deep_copy(bessel_dx_factor, h_dx_factor);
 
-    MemKK::realloc_kokkos(Phi, "pair_pod:Phi", ns*ns);
+    const int ns2   = ns * ns;
+    const int npair = nelements * nelements;
+    MemKK::realloc_kokkos(Phi, "pair_pod:Phi", npair * ns2);
     auto h_Phi = Kokkos::create_mirror_view(Phi);
-    for (int i=0; i<ns*ns; i++) h_Phi[i] = static_cast<KK_FLOAT>(podptr->Phi[i]);
+    for (int i=0; i<npair * ns2; i++) h_Phi[i] = static_cast<KK_FLOAT>(podptr->Phi[i]);
     Kokkos::deep_copy(Phi, h_Phi);
   }
 
@@ -802,26 +809,34 @@ void PairPODKokkos<DeviceType>::copy_from_pod_class(EAPOD *podptr)
     Kokkos::deep_copy(Centroids, h_Centroids);
 
     if (localeapod) {
-      MemKK::realloc_kokkos(invLeftClusterRcut2, "pair_pod:invLeftClusterRcut2", ncce);
-      MemKK::realloc_kokkos(invRightClusterRcut2, "pair_pod:invRightClusterRcut2", ncce);
-      MemKK::realloc_kokkos(leftClusterEdges, "pair_pod:leftClusterEdges", ncce);
-      MemKK::realloc_kokkos(rightClusterEdges, "pair_pod:rightClusterEdges", ncce);
+      auto copy_d = [](t_pod_1d &v, const char *name, const double *src, int n) {
+        MemKK::realloc_kokkos(v, name, n);
+        auto h = Kokkos::create_mirror_view(v);
+        for (int q = 0; q < n; q++) h[q] = static_cast<KK_FLOAT>(src[q]);
+        Kokkos::deep_copy(v, h);
+      };
+      copy_d(invLeftClusterRcut, "pair_pod:invLeftClusterRcut", podptr->invLeftClusterRcut, ncce);
+      copy_d(invRightClusterRcut, "pair_pod:invRightClusterRcut", podptr->invRightClusterRcut, ncce);
+      copy_d(leftClusterEdges, "pair_pod:leftClusterEdges", podptr->leftClusterEdges, ncce);
+      copy_d(rightClusterEdges, "pair_pod:rightClusterEdges", podptr->rightClusterEdges, ncce);
+      copy_d(clusterKernelPar, "pair_pod:clusterKernelPar", podptr->clusterKernelPar, ncce);
 
-      auto h_invLeftClusterRcut2 = Kokkos::create_mirror_view(invLeftClusterRcut2);
-      for (int i=0; i<ncce; i++) h_invLeftClusterRcut2[i] = static_cast<KK_FLOAT>(podptr->invLeftClusterRcut2[i]);
-      Kokkos::deep_copy(invLeftClusterRcut2, h_invLeftClusterRcut2);
-
-      auto h_invRightClusterRcut2 = Kokkos::create_mirror_view(invRightClusterRcut2);
-      for (int i=0; i<ncce; i++) h_invRightClusterRcut2[i] = static_cast<KK_FLOAT>(podptr->invRightClusterRcut2[i]);
-      Kokkos::deep_copy(invRightClusterRcut2, h_invRightClusterRcut2);
-
-      auto h_leftClusterEdges = Kokkos::create_mirror_view(leftClusterEdges);
-      for (int i=0; i<ncce; i++) h_leftClusterEdges[i] = static_cast<KK_FLOAT>(podptr->leftClusterEdges[i]);
-      Kokkos::deep_copy(leftClusterEdges, h_leftClusterEdges);
-
-      auto h_rightClusterEdges = Kokkos::create_mirror_view(rightClusterEdges);
-      for (int i=0; i<ncce; i++) h_rightClusterEdges[i] = static_cast<KK_FLOAT>(podptr->rightClusterEdges[i]);
-      Kokkos::deep_copy(rightClusterEdges, h_rightClusterEdges);
+      if (gateType == 1) {
+        auto copy_i = [](t_pod_1i &v, const char *name, const int *src, int n) {
+          MemKK::realloc_kokkos(v, name, n);
+          auto h = Kokkos::create_mirror_view(v);
+          for (int q = 0; q < n; q++) h[q] = src[q];
+          Kokkos::deep_copy(v, h);
+        };
+        bsgate.K = nClusters;
+        bsgate.ncellmax = podptr->bsg_ncellmax;
+        copy_d(bsgate.x, "pair_pod:bsg_x", podptr->bsg_x, (nClusters + 2) * nelements);
+        copy_d(bsgate.invh, "pair_pod:bsg_invh", podptr->bsg_invh, (nClusters + 1) * nelements);
+        copy_d(bsgate.coef, "pair_pod:bsg_coef", podptr->bsg_coef, 16 * (nClusters + 1) * nelements);
+        copy_d(bsgate.invd, "pair_pod:bsg_invd", podptr->bsg_invd, nelements);
+        copy_i(bsgate.ncell, "pair_pod:bsg_ncell", podptr->bsg_ncell, nelements);
+        copy_i(bsgate.tab, "pair_pod:bsg_tab", podptr->bsg_tab, podptr->bsg_ncellmax * nelements);
+      }
     }
   }
 
@@ -1075,16 +1090,18 @@ void PairPODKokkos<DeviceType>::grow_atoms(int Ni)
     MemKK::realloc_kokkos(forcecoeff, "pair_pod:forcecoeff", n);
     MemKK::realloc_kokkos(bd, "pair_pod:bd", nimax * Mdesc);
     MemKK::realloc_kokkos(cb, "pair_pod:cb", nimax * Mdesc);
+
     if (localeapod) {
+      // only for the native local EA-POD kernels
       MemKK::realloc_kokkos(d_ks, "pair_pod:ks", nimax);
       MemKK::realloc_kokkos(d_kn, "pair_pod:kn", nimax);
       int envtmpmem = 1 + 2*nMaxActiveClusters;
       MemKK::realloc_kokkos(pd, "pair_pod:pd", nimax * envtmpmem);
-    }
-    else if (eapod) {
+    } else if (eapod) {
       int envtmpmem = 1 + 2*nComponents + 3*nClusters;
       MemKK::realloc_kokkos(pd, "pair_pod:pd", nimax * envtmpmem);
     }
+
     Kokkos::deep_copy(numij, 0);
   }
 }
@@ -1096,11 +1113,11 @@ void PairPODKokkos<DeviceType>::grow_pairs(int Nij)
     nijmax = Nij;
     MemKK::realloc_kokkos(rr,   "pair_pod:rr",   nijmax);
     MemKK::realloc_kokkos(rhat, "pair_pod:rhat", 3 * nijmax);
-    bool need_fij = !POD_FUSE_FORCE_TALLY;
+    bool need_fij = false;
 #ifdef KOKKOS_ENABLE_HIP
     // the native force kernels accumulate the pair forces before tallying them
     if constexpr (std::is_same_v<typename DeviceType::execution_space, Kokkos::HIP>)
-      need_fij = need_fij || native_hip;
+      need_fij = native_hip;
 #endif
     if (need_fij) MemKK::realloc_kokkos(fij, "pair_pod:f_ij", 3 * nijmax);
 
@@ -1451,26 +1468,36 @@ void PairPODKokkos<DeviceType>::radialbasis(
 
 template<class DeviceType>
 void PairPODKokkos<DeviceType>::radialPhi(t_pod_1d rbft, t_pod_1d drbft, t_pod_1d Phi,
-                                          t_pod_1d rbf,t_pod_1d drbf,
-                                          int Nij, int ns, int nrbfmax)
+                                          t_pod_1d rbf, t_pod_1d drbf,
+                                          t_pod_1i ti, t_pod_1i tj,
+                                          int nelements, int Nij, int ns, int nrbfmax)
 {
+  using c_1d = Kokkos::View<const KK_FLOAT*, typename t_pod_1d::array_layout, DeviceType,
+                            Kokkos::MemoryTraits<Kokkos::RandomAccess>>;
+  const c_1d l_phi = Phi;
+
+  const int ns2 = ns * ns;
+
   Kokkos::parallel_for("radialPhi",
     Kokkos::RangePolicy<DeviceType>(0, Nij * nrbfmax),
     KOKKOS_LAMBDA(const int idx) {
-        const int j = idx / Nij;  // col in output
-        const int i = idx % Nij;  // row in output
+      const int j = idx / Nij;  // col in output (radial basis index)
+      const int i = idx % Nij;  // row in output (pair index)
 
-        KK_ACC_FLOAT sum1 = 0.0;
-        KK_ACC_FLOAT sum2 = 0.0;
+      const int pair     = ti(i) * nelements + tj(i);
+      const int phi_base = pair * ns2 + ns * j;
 
-        for (int k = 0; k < ns; ++k) {
-            const KK_FLOAT phi_kj = Phi(k + ns * j);
-            sum1 += static_cast<KK_ACC_FLOAT>(rbft(i + Nij * k) * phi_kj);
-            sum2 += static_cast<KK_ACC_FLOAT>(drbft(i + Nij * k) * phi_kj);
-        }
+      KK_ACC_FLOAT sum1 = 0.0;
+      KK_ACC_FLOAT sum2 = 0.0;
 
-        rbf(i + Nij * j) = static_cast<KK_FLOAT>(sum1);
-        drbf(i + Nij * j) = static_cast<KK_FLOAT>(sum2);
+      for (int k = 0; k < ns; ++k) {
+        const KK_FLOAT phi_kj = l_phi(phi_base + k);
+        sum1 += static_cast<KK_ACC_FLOAT>(rbft (i + Nij * k) * phi_kj);
+        sum2 += static_cast<KK_ACC_FLOAT>(drbft(i + Nij * k) * phi_kj);
+      }
+
+      rbf (i + Nij * j) = static_cast<KK_FLOAT>(sum1);
+      drbf(i + Nij * j) = static_cast<KK_FLOAT>(sum2);
     });
 }
 
@@ -1865,7 +1892,7 @@ void PairPODKokkos<DeviceType>::twobody_forces_bspline(
 
       KK_ACC_FLOAT cR = 0.0;
       for (int s = 0; s < 4; ++s)
-        cR += cb2(ii + Ni * s) * l_drbf2(n + Nij * s);
+        cR += static_cast<KK_ACC_FLOAT>(cb2(ii + Ni * s) * l_drbf2(n + Nij * s));
 
       const int i1 = 3 * n;
       fij(i1 + 0) += static_cast<KK_FLOAT>(cR * static_cast<KK_ACC_FLOAT>(l_rhat(n)));
@@ -2076,239 +2103,195 @@ void PairPODKokkos<DeviceType>::fourbody_forcecoeff(t_pod_1d fb4, t_pod_1d cb4,
   }
 }
 
-struct PODVirial {
-  KK_ACC_FLOAT v[6];
-};
+/* ----------------------------------------------------------------------
+   many-body angular part for one pair, nested Horner (w -> v -> u):
+   E  = sum fc*dR * u^p v^q w^r
+   Du = sum fc* R * p u^(p-1) v^q w^r   (same for Dv, Dw)
+   fc(b0 + ne*mono(p,q,r) + stride*m), m < NR
+   NR = nrbf3 and MD = P3 are compile-time, so the loops over the radial
+   functions and over the monomial degrees unroll completely
+------------------------------------------------------------------------- */
+template<int NR, int MD, class ViewType>
+KOKKOS_FORCEINLINE_FUNCTION
+void pod_horner_uvw(const ViewType &fc, const int b0, const int ne, const int stride,
+                    const KK_FLOAT *rb, const KK_FLOAT *drb,
+                    const KK_FLOAT u, const KK_FLOAT v, const KK_FLOAT w,
+                    KK_ACC_FLOAT &E3, KK_ACC_FLOAT &Du, KK_ACC_FLOAT &Dv, KK_ACC_FLOAT &Dw)
+{
+  KK_ACC_FLOAT F3 = 0.0;
+  E3 = 0.0; Du = 0.0; Dv = 0.0; Dw = 0.0;
 
-// NR = nrbf3 and MD = P3 are compile-time, so the radial arrays have their exact size
-// and the loops over them and over the monomial degrees unroll completely
-template<class DeviceType, bool BSPLINE, bool FUSEF, bool VGLOBAL, int NR, int MD>
-struct PODAllBodyForceFunctor {
-  typedef DeviceType device_type;
-  typedef PODVirial value_type;
-  typedef ArrayTypes<DeviceType> AT;
-  typedef Kokkos::View<KK_FLOAT*, DeviceType> t_1d;
-  typedef Kokkos::View<int*, DeviceType> t_1i;
-
-  t_1d rr, rhat, rbf, drbf, drbf2, fc, cb2, fij;
-  t_1i idxi, tj, base, ai, aj;
-  typename AT::t_kkacc_1d_3 f;
-  typename AT::t_kkacc_1d_6 vatom;
-  int Ni, Nij, ne, nr2, nr3, P3, K3;
-  int vflag_atom;
-
-  KOKKOS_INLINE_FUNCTION
-  void init(value_type &dst) const { for (int d = 0; d < 6; ++d) dst.v[d] = 0.0; }
-
-  KOKKOS_INLINE_FUNCTION
-  void join(value_type &dst, const value_type &src) const {
-    for (int d = 0; d < 6; ++d) dst.v[d] += src.v[d];
-  }
-
-  KOKKOS_INLINE_FUNCTION
-  void operator()(const int j) const { value_type dummy; compute_pair(j, dummy); }
-
-  KOKKOS_INLINE_FUNCTION
-  void operator()(const int j, value_type &vir) const { compute_pair(j, vir); }
-
-  KOKKOS_INLINE_FUNCTION
-  void compute_pair(const int j, value_type &vir) const
-  {
-    const int ia = idxi(j);
-    const int te = tj(j);
-
-    const KK_FLOAT dij  = rr(j);
-    const KK_FLOAT u    = rhat(j);
-    const KK_FLOAT v    = rhat(j +   Nij);
-    const KK_FLOAT w    = rhat(j + 2*Nij);
-    const KK_FLOAT invr = (KK_FLOAT) 1.0 / dij;
-
-    KK_FLOAT rb[NR > 0 ? NR : 1], drb[NR > 0 ? NR : 1];
-    pod_static_for<NR>([&](auto m) {
-      rb[m]  = rbf (j + Nij*m);
-      drb[m] = drbf(j + Nij*m);
-    });
-
-    // two-body (drbf = R'): A00 = 1 -> accumulate to fcAdR
-    KK_ACC_FLOAT fcAdR = 0.0;
-    if constexpr (BSPLINE) {
-      const int i2 = ia + Ni*(base(j) + nr2*te);
-      #pragma unroll
-      for (int s = 0; s < 4; ++s)
-        fcAdR += cb2(i2 + Ni*s) * drbf2(j + Nij*s);
-    } else {
-      const int i2 = ia + Ni*nr2*te;
-      pod_static_for<NR>([&](auto m) { fcAdR += cb2(i2 + Ni*m) * drb[m]; });
-      for (int m = NR; m < nr2; ++m)
-        fcAdR += cb2(i2 + Ni*m) * drbf2(j + Nij*m);
-    }
-
-    // many-body: fcRdA + fcAdR
-    // fcAdR = sum dR     u^(p  ) v^(q  ) w^(r  )
-    // Du    = sum  R  p  u^(p-1) v^(q  ) w^(r  )
-    // Dv    = sum  R  q  u^(p  ) v^(q-1) w^(r  )
-    // Dw    = sum  R  r  u^(p  ) v^(q  ) w^(r-1)
-    // Nested Horner in decreasing polynomial degree (w -> v -> u)
-    const int NeK3 = ne * K3;
-    const int ii   = te + NeK3 * NR * ia;
-
-    // w-dir: value(dR) / value(R) / d/du / d/dv / d/dw
-    KK_ACC_FLOAT E3 = 0.0, F3 = 0.0, Du = 0.0, Dv = 0.0, Dw = 0.0;
+  #pragma unroll
+  for (int r = MD; r >= 0; --r) {
+    const int QM = MD - r;
+    // v-dir: value(dR) / value(R) / d/du / d/dv
+    KK_ACC_FLOAT E2 = 0.0, F2 = 0.0, Gu2 = 0.0, Gv2 = 0.0;
 
     #pragma unroll
-    for (int r = MD; r >= 0; --r) {
-      const int QM = MD - r;
-      // v-dir: value(dR) / value(R) / d/du / d/dv
-      KK_ACC_FLOAT E2 = 0.0, F2 = 0.0, Gu2 = 0.0, Gv2 = 0.0;
+    for (int q = QM; q >= 0; --q) {
+      const int PM = QM - q;
+      // u-dir: value(dR) / value(R) / d/du
+      KK_ACC_FLOAT E1 = 0.0, F1 = 0.0, Gu1 = 0.0;
 
       #pragma unroll
-      for (int q = QM; q >= 0; --q) {
-        const int PM = QM - q;
-        // u-dir: value(dR) / value(R) / d/du
-        KK_ACC_FLOAT E1 = 0.0, F1 = 0.0, Gu1 = 0.0;
-
-        #pragma unroll
-        for (int p = PM; p >= 0; --p) {
-          const int b = ii + ne * pod_mono_index(p, q, r);
-          KK_ACC_FLOAT fcR = 0.0, fcdR = 0.0;
-          pod_static_for<NR>([&](auto m) {
-            const KK_FLOAT c = fc(b + NeK3*m);
-            fcR  += c * rb[m];
-            fcdR += c * drb[m];
-          });
-
-          if (p == PM) {                 // leading term: no multiply
-            E1 = fcdR;
-            F1 = fcR;                    // Gu1 = 0
-          } else {                       // derivative first (reuse F1)
-            Gu1 = (p == PM-1) ? F1 : Gu1*u + F1;
-            F1  = F1*u + fcR;
-            E1  = E1*u + fcdR;
-          }
-        }
-
-        // fold u- into v- polynomial
-        if (q == QM) {                   // leading term (PM == 0 -> Gu1 = 0)
-          E2 = E1;
-          F2 = F1;                       // Gu2, Gv2 = 0
-        } else {
-          const bool second = (q == QM-1);
-          Gv2 = second ? F2  : Gv2*v + F2;    // d/dv, reuse F2
-          Gu2 = second ? Gu1 : Gu2*v + Gu1;
-          F2  = F2*v + F1;
-          E2  = E2*v + E1;
+      for (int p = PM; p >= 0; --p) {
+        const int b = b0 + ne * pod_mono_index(p, q, r);
+        KK_ACC_FLOAT fcR = 0.0, fcdR = 0.0;
+        pod_static_for<NR>([&](auto m) {
+          const KK_FLOAT c = fc(b + stride*m);
+          fcR  += static_cast<KK_ACC_FLOAT>(c * rb[m]);
+          fcdR += static_cast<KK_ACC_FLOAT>(c * drb[m]);
+        });
+        if (p == PM) {                   // leading term: no multiply
+          E1 = fcdR;
+          F1 = fcR;                      // Gu1 = 0
+        } else {                         // derivative first (reuse F1)
+          Gu1 = (p == PM-1) ? F1 : Gu1*u + F1;
+          F1  = F1*u + fcR;
+          E1  = E1*u + fcdR;
         }
       }
 
-      // fold v- into w- polynomial
-      if (r == MD) {                     // leading term (QM == 0 -> Gu2, Gv2 = 0)
-        E3 = E2;
-        F3 = F2;                         // Du, Dv, Dw = 0
+      // fold u- into v- polynomial
+      if (q == QM) {                     // leading term (PM == 0 -> Gu1 = 0)
+        E2 = E1;
+        F2 = F1;                         // Gu2, Gv2 = 0
       } else {
-        const bool third = (r == MD-1);
-        Dw = third ? F3  : Dw*w + F3;    // d/dw, reuse F3
-        Du = third ? Gu2 : Du*w + Gu2;
-        Dv = third ? Gv2 : Dv*w + Gv2;
-        F3 = F3*w + F2;
-        E3 = E3*w + E2;
+        const bool second = (q == QM-1);
+        Gv2 = second ? F2  : Gv2*v + F2; // d/dv, reuse F2
+        Gu2 = second ? Gu1 : Gu2*v + Gu1;
+        F2  = F2*v + F1;
+        E2  = E2*v + E1;
       }
     }
-    fcAdR += E3;
 
-    // Jacobian: J = d(u,v,w) / d(x,y,z) = (I - rhat rhat^T) / r
-    // f_ij = fc * d(R * A) = J * Dr_hat + fc * A * r_hat
-    //      = Dr_hat/r + (fcAdR - (Dr_hat*r_hat)/r) r_hat
-    const KK_ACC_FLOAT g  = Du*u + Dv*v + Dw*w;
-    const KK_ACC_FLOAT sr = fcAdR - g*invr;
-    const KK_ACC_FLOAT fx = Du*invr + sr*u;
-    const KK_ACC_FLOAT fy = Dv*invr + sr*v;
-    const KK_ACC_FLOAT fz = Dw*invr + sr*w;
-
-    // force tally
-    if constexpr (FUSEF) {
-      const int gi = ai(j), gj = aj(j);
-      Kokkos::atomic_add(&f(gi,0), fx);
-      Kokkos::atomic_add(&f(gi,1), fy);
-      Kokkos::atomic_add(&f(gi,2), fz);
-      Kokkos::atomic_sub(&f(gj,0), fx);
-      Kokkos::atomic_sub(&f(gj,1), fy);
-      Kokkos::atomic_sub(&f(gj,2), fz);
+    // fold v- into w- polynomial
+    if (r == MD) {                       // leading term (QM == 0 -> Gu2, Gv2 = 0)
+      E3 = E2;
+      F3 = F2;                           // Du, Dv, Dw = 0
     } else {
-      fij(3*j+0) = fx;
-      fij(3*j+1) = fy;
-      fij(3*j+2) = fz;
-    }
-
-    // virial
-    if (VGLOBAL || vflag_atom) {
-      const KK_ACC_FLOAT dx = dij*u, dy = dij*v, dz = dij*w;
-      if constexpr (VGLOBAL) {
-        vir.v[0] += dx*fx;
-        vir.v[1] += dy*fy;
-        vir.v[2] += dz*fz;
-        vir.v[3] += dx*fy;
-        vir.v[4] += dx*fz;
-        vir.v[5] += dy*fz;
-      }
-      if (vflag_atom) {
-        const int gi = ai(j), gj = aj(j);
-        const KK_ACC_FLOAT h = -0.5;
-        const KK_ACC_FLOAT vl[6] = {h*dx*fx, h*dy*fy, h*dz*fz, h*dx*fy, h*dx*fz, h*dy*fz};
-        for (int d = 0; d < 6; ++d) {
-          Kokkos::atomic_add(&vatom(gi,d), vl[d]);
-          Kokkos::atomic_add(&vatom(gj,d), vl[d]);
-        }
-      }
+      const bool third = (r == MD-1);
+      Dw = third ? F3  : Dw*w + F3;      // d/dw, reuse F3
+      Du = third ? Gu2 : Du*w + Gu2;
+      Dv = third ? Gv2 : Dv*w + Gv2;
+      F3 = F3*w + F2;
+      E3 = E3*w + E2;
     }
   }
-};
+}
+
+/* ----------------------------------------------------------------------
+   compile-time dispatch on (nrbf3, P3); nrbf3 = 0 (no many-body radial
+   functions) dispatches as well
+------------------------------------------------------------------------- */
 
 template<class DeviceType>
-void PairPODKokkos<DeviceType>::allbody_forces(t_pod_1d l_fij, t_pod_1d l_cb2, int Ni, int Nij)
+void PairPODKokkos<DeviceType>::allbody_forces(t_pod_1d l_cb2, int Ni, int Nij)
 {
   if (Nij <= 0) return;
   if (nrbf3 > POD_MAX_NRBF)
     error->one(FLERR, "Pair style pod/kk supports at most {} three-body radial basis functions "
                "without the native AMD GPU kernels", POD_MAX_NRBF);
-  const bool vg = (vflag_global != 0);
   pod_dispatch_int<0, POD_MAX_NRBF>(nrbf3, [&](auto NR) {
-    pod_dispatch_int<0, POD_MAX_DEG>(P3, [&](auto MD) {
-      constexpr int nr = decltype(NR)::value, md = decltype(MD)::value;
-      if (use_bspline) {
-        if (vg) this->template allbody_forces_impl<true,  true,  nr, md>(l_fij, l_cb2, Ni, Nij);
-        else    this->template allbody_forces_impl<true,  false, nr, md>(l_fij, l_cb2, Ni, Nij);
-      } else {
-        if (vg) this->template allbody_forces_impl<false, true,  nr, md>(l_fij, l_cb2, Ni, Nij);
-        else    this->template allbody_forces_impl<false, false, nr, md>(l_fij, l_cb2, Ni, Nij);
-      }
+    pod_dispatch_int<1, POD_MAX_DEG>(P3, [&](auto MD) {
+      this->template allbody_forces_impl<decltype(NR)::value, decltype(MD)::value>(l_cb2, Ni, Nij);
     });
   });
 }
 
-template<class DeviceType>
-template<bool BSPLINE, bool VGLOBAL, int NR, int MD>
-void PairPODKokkos<DeviceType>::allbody_forces_impl(t_pod_1d l_fij, t_pod_1d l_cb2,
-                                                    const int Ni, const int Nij)
-{
-  PODAllBodyForceFunctor<DeviceType, BSPLINE, POD_FUSE_FORCE_TALLY, VGLOBAL, NR, MD> fn;
-  fn.rr = rr;       fn.rhat = rhat;
-  fn.rbf = rbf;     fn.drbf = drbf;   fn.drbf2 = drbf2;
-  fn.fc = forcecoeff;
-  fn.cb2 = l_cb2;   fn.fij = l_fij;   // if tally-fused: fij unused (empty)
-  fn.idxi = idxi;   fn.tj = tj;       fn.base = bs_base;
-  fn.ai = ai;       fn.aj = aj;
-  fn.f = f;         fn.vatom = d_vatom;
-  fn.Ni = Ni;  fn.Nij = Nij;  fn.ne = nelements;
-  fn.nr2 = nrbf2;  fn.nr3 = nrbf3;  fn.P3 = P3;  fn.K3 = K3;
-  fn.vflag_atom = vflag_atom;
+/* ----------------------------------------------------------------------
+   per pair (i,j): f_ij = d/dr_j [ 2-body + many-body ], tally f, virial
+------------------------------------------------------------------------- */
 
-  if constexpr (VGLOBAL) {
-    PODVirial sv;
-    Kokkos::parallel_reduce("allbody_forces_virial",
-                            Kokkos::RangePolicy<DeviceType>(0, Nij), fn, sv);
-    for (int d = 0; d < 6; ++d) virial[d] -= sv.v[d];
+template<class DeviceType>
+template<int NR, int MD>
+void PairPODKokkos<DeviceType>::allbody_forces_impl(t_pod_1d l_cb2, const int Ni, const int Nij)
+{
+  auto l_rr = rr;      auto l_rhat = rhat;
+  auto l_rbf = rbf;    auto l_drbf = drbf;   auto l_drbf2 = drbf2;
+  auto l_fc = forcecoeff;
+  auto l_idxi = idxi;  auto l_tj = tj;       auto l_base = bs_base;
+  auto l_ai = ai;      auto l_aj = aj;
+  auto l_f = f;        auto l_vatom = d_vatom;
+
+  const bool l_bspline = use_bspline;
+  const int  l_vatomflag = vflag_atom;
+  const int  ne   = nelements;
+  const int  nr2  = nrbf2;
+  const int  NeK3 = nelements * K3;
+
+  auto body = KOKKOS_LAMBDA(const int j, EV_FLOAT &ev) {
+    const int ia = l_idxi(j);
+    const int te = l_tj(j);
+
+    const KK_FLOAT dij  = l_rr(j);
+    const KK_FLOAT u    = l_rhat(j);
+    const KK_FLOAT v    = l_rhat(j +   Nij);
+    const KK_FLOAT w    = l_rhat(j + 2*Nij);
+    const KK_FLOAT invr = static_cast<KK_FLOAT>(1.0) / dij;
+
+    KK_FLOAT rb[NR > 0 ? NR : 1], drb[NR > 0 ? NR : 1];
+    pod_static_for<NR>([&](auto m) {
+      rb[m]  = l_rbf (j + Nij*m);
+      drb[m] = l_drbf(j + Nij*m);
+    });
+
+    // two-body (drbf = R'): A00 = 1 -> accumulate to fr
+    KK_ACC_FLOAT fr = 0.0;
+    if (l_bspline) {
+      const int i2 = ia + Ni*(l_base(j) + nr2*te);
+      for (int s = 0; s < 4; ++s)
+        fr += static_cast<KK_ACC_FLOAT>(l_cb2(i2 + Ni*s) * l_drbf2(j + Nij*s));
+    } else {                               // drbf2 == drbf, nrbf2 >= nrbf3
+      const int i2 = ia + Ni*nr2*te;
+      pod_static_for<NR>([&](auto m) { fr += static_cast<KK_ACC_FLOAT>(l_cb2(i2 + Ni*m) * drb[m]); });
+      for (int m = NR; m < nr2; ++m)
+        fr += static_cast<KK_ACC_FLOAT>(l_cb2(i2 + Ni*m) * l_drbf2(j + Nij*m));
+    }
+
+    // many-body: radial (E) and angular (Du, Dv, Dw) components
+    KK_ACC_FLOAT E, Du, Dv, Dw;
+    pod_horner_uvw<NR, MD>(l_fc, te + NeK3*NR*ia, ne, NeK3, rb, drb, u, v, w, E, Du, Dv, Dw);
+    fr += E;
+
+    // Jacobian: J = d(u,v,w) / d(x,y,z) = (I - rhat rhat^T) / r
+    // f_ij = Dr_hat/r + (fr - (Dr_hat*r_hat)/r) r_hat
+    const KK_ACC_FLOAT sr = fr - (Du*u + Dv*v + Dw*w)*invr;
+    const KK_ACC_FLOAT fx = Du*invr + sr*u;
+    const KK_ACC_FLOAT fy = Dv*invr + sr*v;
+    const KK_ACC_FLOAT fz = Dw*invr + sr*w;
+
+    // force tally (full NeighList + newton on)
+    const int gi = l_ai(j), gj = l_aj(j);
+    Kokkos::atomic_add(&l_f(gi,0), fx);
+    Kokkos::atomic_add(&l_f(gi,1), fy);
+    Kokkos::atomic_add(&l_f(gi,2), fz);
+    Kokkos::atomic_sub(&l_f(gj,0), fx);
+    Kokkos::atomic_sub(&l_f(gj,1), fy);
+    Kokkos::atomic_sub(&l_f(gj,2), fz);
+
+    // virial
+    const KK_ACC_FLOAT delx = -dij*u, dely = -dij*v, delz = -dij*w;
+    const KK_ACC_FLOAT vl[6] = {delx*fx, dely*fy, delz*fz, delx*fy, delx*fz, dely*fz};
+    for (int d = 0; d < 6; ++d) ev.v[d] += vl[d];
+
+    if (l_vatomflag) {
+      const KK_ACC_FLOAT h = 0.5;
+      for (int d = 0; d < 6; ++d) {
+        Kokkos::atomic_add(&l_vatom(gi,d), h*vl[d]);
+        Kokkos::atomic_add(&l_vatom(gj,d), h*vl[d]);
+      }
+    }
+  };
+
+  // without a global virial the reduction is dropped (PODNoReduce)
+  const Kokkos::RangePolicy<DeviceType> policy(0, Nij);
+  if (vflag_global) {
+    EV_FLOAT ev;
+    Kokkos::parallel_reduce("PairPODKokkos::allbody_forces_virial", policy, body, ev);
+    for (int d = 0; d < 6; ++d) virial[d] += static_cast<double>(ev.v[d]);
   } else {
-    Kokkos::parallel_for("allbody_forces", Kokkos::RangePolicy<DeviceType>(0, Nij), fn);
+    Kokkos::parallel_for("PairPODKokkos::allbody_forces", policy, PODNoReduce<decltype(body)>{body});
   }
 }
 
@@ -2446,7 +2429,7 @@ void PairPODKokkos<DeviceType>::blockatom_base_descriptors(t_pod_1d bd, int Ni, 
                   bessel_neg_alpha, bessel_pi_inv_t1, bessel_dx_factor, ti, tj,
                   nelements, besseldegree, inversedegree, nbesselpars, Nij);
 
-      radialPhi(rbft, drbft, Phi, rbf, drbf, Nij, ns, nrbfmax);
+      radialPhi(rbft, drbft, Phi, rbf, drbf, ti, tj, nelements, Nij, ns, nrbfmax);
     }
   }
 
@@ -2602,14 +2585,28 @@ void PairPODKokkos<DeviceType>::cb_strided(int Ni)
 #endif
 }
 
+// true if the native local EA-POD kernels can be used: they implement the gate
+// cutoff x kernel (gateType 0, any cutoff and kernel type), not the B-spline gate
+template<class DeviceType>
+bool PairPODKokkos<DeviceType>::lenv_native_ok() const
+{
+#ifdef KOKKOS_ENABLE_HIP
+  if constexpr (std::is_same_v<typename DeviceType::execution_space, Kokkos::HIP>)
+    return native_hip && (hip_flags & HIP_PORT) && (gateType == 0) &&
+        (clusterCutoffType >= 0) && (clusterCutoffType <= 1) && (clusterKernelType >= 0) &&
+        (clusterKernelType <= 1) && (nMaxActiveClusters >= 1);
+#endif
+  return false;
+}
+
 // true if the native one-wavefront-per-atom local EA-POD kernel can be used
 template<class DeviceType>
 bool PairPODKokkos<DeviceType>::lenv_wave_ok(int /*Nij*/) const
 {
 #ifdef KOKKOS_ENABLE_HIP
   if constexpr (std::is_same_v<typename DeviceType::execution_space, Kokkos::HIP>)
-    return native_hip && (hip_flags & HIP_PORT) && (hip_flags & HIP_LENV_ATOM) &&
-        (nMaxActiveClusters >= 1) && (nMaxActiveClusters <= PODHIP::LP_KMAX);
+    return lenv_native_ok() && (hip_flags & HIP_LENV_ATOM) &&
+        (nMaxActiveClusters <= PODHIP::LP_KMAX);
 #endif
   return false;
 }
@@ -2651,52 +2648,13 @@ void PairPODKokkos<DeviceType>::blockatom_base_coefficients(t_pod_1d ei, t_pod_1
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
-KOKKOS_INLINE_FUNCTION
-void PairPODKokkos<DeviceType>::cluster_cutoff_poly_sq(const KK_FLOAT pc, const KK_FLOAT inv_rcut2, KK_FLOAT &fcut, KK_FLOAT &dfcut)
-{
-  const KK_FLOAT u   = (pc * pc) * inv_rcut2;
-  const KK_FLOAT u2  = u * u;
-  const KK_FLOAT omu = static_cast<KK_FLOAT>(1.0) - u;
-
-  fcut  = static_cast<KK_FLOAT>(1.0) - u2 * u * (static_cast<KK_FLOAT>(10.0) - u * (static_cast<KK_FLOAT>(15.0) - static_cast<KK_FLOAT>(6.0) * u));
-
-  // dfcut := (1/(2pc)) * d(fcut)/dpc
-  dfcut = static_cast<KK_FLOAT>(-30.0) * u2 * omu * omu * inv_rcut2;
-}
-
-/* ---------------------------------------------------------------------- */
-
-template<class DeviceType>
-KOKKOS_INLINE_FUNCTION
-void PairPODKokkos<DeviceType>::cluster_cutoff_hat(
-    const KK_FLOAT pc, const KK_FLOAT inv_rcut2, KK_FLOAT &fcut, KK_FLOAT &dfcut)
-{
-  const KK_FLOAT y2   = (pc * pc) * inv_rcut2; // (pc/r)^2
-  const KK_FLOAT omy  = static_cast<KK_FLOAT>(1.0) - y2 * y2;         // 1-(pc/r)^4
-  const KK_FLOAT omy2 = omy * omy;
-
-  fcut = omy2 * omy2; // (1-y^4)^4
-
-  // dfcut := (1/(2pc)) * d(fcut)/dpc
-  dfcut = static_cast<KK_FLOAT>(-8.0) * inv_rcut2 * y2 * omy2 * omy;
-}
-
-/* ---------------------------------------------------------------------- */
-
-template<class DeviceType>
-void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
+template<int NAC>
+void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors_impl(
     t_pod_1d ei, t_pod_1d cb, t_pod_1d B, int Ni)
 {
   const int nCls    = nClusters;
   const int nDes    = Mdesc;
   const int nCoeff  = nCoeffPerElement;
-  const int nActMax = nMaxActiveClusters;
-
-  int totIters = Ni * nActMax;
-  auto D       = Kokkos::subview(pd, std::make_pair(0, totIters));
-  auto dD_dpca = Kokkos::subview(pd, std::make_pair(totIters, 2*totIters));
-  auto pca     = Kokkos::subview(pd, std::make_pair(2*totIters, 2*totIters + Ni));
-  auto U       = pca; // reuse buffer
 
   auto proj = Proj;
   auto cent = Centroids;
@@ -2705,14 +2663,99 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
 
   auto ledges   = leftClusterEdges;
   auto redges   = rightClusterEdges;
-  auto invlcut2 = invLeftClusterRcut2;
-  auto invrcut2 = invRightClusterRcut2;
+  auto invlcut  = invLeftClusterRcut;
+  auto invrcut  = invRightClusterRcut;
+  auto kpar     = clusterKernelPar;
+  const int ctype = clusterCutoffType;
+  const int ktype = clusterKernelType;
+  const int gtype = gateType;
+  auto bsg = bsgate;
 
-  auto ks = d_ks;
-  auto kn = d_kn;
+  Kokkos::parallel_for("MoE_local_env_descriptors",
+    Kokkos::RangePolicy<DeviceType>(0, Ni), KOKKOS_LAMBDA(const int i) {
+      const int typei = tyai[i];
+      const int nc    = typei * nCoeff;
+      const int ncdt  = typei * nDes;
+      const int ncct  = typei * nCls;
 
+      // 1) PCA
+      KK_ACC_FLOAT pcai = 0.0;
+      for (int m = 0; m < nDes; ++m)
+        pcai += static_cast<KK_ACC_FLOAT>(proj[ncdt + m] * B[i + Ni * m]);
+
+      // 2) gate
+      KK_FLOAT P[NAC], dP[NAC];
+      int kl;
+      const int kni = (gtype == 1)
+          ? bsg(pcai, typei, P, dP, kl)
+          : pod_local_gate(pcai, ncct, nCls, NAC, ledges, redges, cent, invlcut, invrcut, kpar,
+                           ctype, ktype, P, dP, kl);
+
+      // 3) E = c0 + sum_k P_k e_k,
+      // e_k = c_k B, U = dE/dpca = sum_k dP_k e_k
+      const int knc = 1 + nc + kl*nDes;
+      KK_ACC_FLOAT E[NAC];
+      for (int k = 0; k < NAC; ++k) E[k] = 0;
+      for (int m = 0; m < nDes; ++m) {
+        const KK_FLOAT b = B[i + Ni * m];
+        for (int k = 0; k < kni; ++k)
+          E[k] += static_cast<KK_ACC_FLOAT>(cefs[knc + k * nDes + m] * b);
+      }
+
+      KK_ACC_FLOAT ET = 0, U = 0;
+      for (int k = 0; k < kni; ++k) {
+        ET += static_cast<KK_ACC_FLOAT>(P[k]) * E[k];
+        U  += static_cast<KK_ACC_FLOAT>(dP[k]) * E[k];
+      }
+      ei[i] = static_cast<KK_FLOAT>(static_cast<KK_ACC_FLOAT>(cefs[nc]) + ET);
+
+      // 4) Environment force coefficients, cb = U proj + sum_k P_k c_k
+      for (int m = 0; m < nDes; ++m) {
+        KK_ACC_FLOAT cbm = U * static_cast<KK_ACC_FLOAT>(proj[ncdt + m]);
+        for (int k = 0; k < kni; ++k)
+          cbm += static_cast<KK_ACC_FLOAT>(cefs[knc + k*nDes + m] * P[k]);
+        cb[i + Ni*m] = static_cast<KK_FLOAT>(cbm);
+      }
+  });
+}
+
+template<class DeviceType>
+void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
+    t_pod_1d ei, t_pod_1d cb, t_pod_1d B, int Ni)
+{
 #ifdef KOKKOS_ENABLE_HIP
   if constexpr (std::is_same_v<typename DeviceType::execution_space, Kokkos::HIP>) {
+    const int nCls    = nClusters;
+    const int nDes    = Mdesc;
+    const int nCoeff  = nCoeffPerElement;
+    const int nActMax = nMaxActiveClusters;
+
+    const int totIters = Ni * nActMax;
+    auto D       = Kokkos::subview(pd, std::make_pair(0, totIters));
+    auto dD_dpca = Kokkos::subview(pd, std::make_pair(totIters, 2*totIters));
+    auto pca     = Kokkos::subview(pd, std::make_pair(2*totIters, 2*totIters + Ni));
+    auto U       = pca; // reuse buffer
+
+    auto proj = Proj;
+    auto cent = Centroids;
+    auto cefs = coefficients;
+    auto tyai = typeai;
+    auto ledges  = leftClusterEdges;
+    auto redges  = rightClusterEdges;
+    auto invlcut = invLeftClusterRcut;
+    auto invrcut = invRightClusterRcut;
+    auto ks = d_ks;
+    auto kn = d_kn;
+    // the gate settings of the native kernels
+    auto lenv_args = [&]() {
+      PODHIP::LocalEnvArgs la{nCls, nDes, nCoeff, nActMax, 0};
+      la.kpar = clusterKernelPar.data();
+      la.ctype = clusterCutoffType;
+      la.ktype = clusterKernelType;
+      return la;
+    };
+
+    // the native kernels implement the cutoff x kernel gate (gateType 0), see lenv_native_ok()
     if (desc_atom) {
       // one wavefront per atom, with the 3- and 4-body descriptors (desc_atom implies
       // desc_in_lenv); the descriptors and the coefficients of atom i are [i*nDes + m]
@@ -2722,13 +2765,13 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
                              nelements, nrbf3, nabf3_active, nrbf4, nabf4, K3, Q4, Ni,
                              (nl4 > 0) && (lenv_nij > 2));
       g.split = (hip_flags & HIP_DESC_SPLIT) ? 1 : 0;
-      PODHIP::LocalEnvArgs la{nCls, nDes, nCoeff, nActMax, 0};
+      PODHIP::LocalEnvArgs la = lenv_args();
       la.numij = numij.data();    // per-atom 3/4-body tests, as CPU pair pod
       la.ps = pair_stride;
       la.dpp = (hip_flags & HIP_LENV_DPP) ? 1 : 0;
       if (!PODHIP::localenv_wave<KK_FLOAT, KK_ACC_FLOAT>(Kokkos::HIP().hip_stream(), ei.data(),
               cb.data(), B.data(), g, sumU.data(), proj.data(), ledges.data(), redges.data(),
-              cent.data(), cefs.data(), invlcut2.data(), invrcut2.data(), tyai.data(), la, nl2,
+              cent.data(), cefs.data(), invlcut.data(), invrcut.data(), tyai.data(), la, nl2,
               nl3, Ni, nDes, 1, (hip_flags & HIP_LENV_PRE) != 0, hf_sizes(lenv_nij)))
         error->one(FLERR, "pair pod/kk: the native local EA-POD kernel failed");
       return;
@@ -2740,9 +2783,9 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
       auto d4 = Kokkos::subview(B, std::make_pair(Ni * (nl2 + nl3), Ni * (nl2 + nl3 + nl4)));
       base_descriptors34(d3, d4, Ni, lenv_nij);
     }
-    if (native_hip && (hip_flags & HIP_PORT)) {
+    if (lenv_native_ok()) {
       const hipStream_t stream = Kokkos::HIP().hip_stream();
-      const PODHIP::LocalEnvArgs la{nCls, nDes, nCoeff, nActMax};
+      const PODHIP::LocalEnvArgs la = lenv_args();
       const bool split = (nActMax <= PODHIP::LP_KMAX);
       const bool ok = split
           ? (PODHIP::launch(PODHIP::localenv_pca_split_kernel<KK_FLOAT, KK_ACC_FLOAT>,
@@ -2751,14 +2794,14 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
              PODHIP::launch(PODHIP::localenv_atom_split_kernel<KK_FLOAT, KK_ACC_FLOAT>,
                  PODHIP::nblocks_for(Ni, 64), 256, 0, stream, ei.data(), D.data(),
                  dD_dpca.data(), U.data(), pca.data(), ks.data(), kn.data(), B.data(),
-                 cent.data(), cefs.data(), invlcut2.data(), invrcut2.data(), tyai.data(), la, Ni))
+                 cent.data(), cefs.data(), invlcut.data(), invrcut.data(), tyai.data(), la, Ni))
           : (PODHIP::launch(PODHIP::localenv_pca_kernel<KK_FLOAT, KK_ACC_FLOAT>,
                  PODHIP::nblocks_for(Ni, 256), 256, 0, stream, pca.data(), ks.data(), kn.data(),
                  B.data(), proj.data(), ledges.data(), redges.data(), tyai.data(), la, Ni) &&
              PODHIP::launch(PODHIP::localenv_atom_kernel<KK_FLOAT, KK_ACC_FLOAT>,
                  PODHIP::nblocks_for(Ni, 256), 256, 0, stream, ei.data(), D.data(),
                  dD_dpca.data(), U.data(), pca.data(), ks.data(), kn.data(), B.data(),
-                 cent.data(), cefs.data(), invlcut2.data(), invrcut2.data(), tyai.data(), la, Ni));
+                 cent.data(), cefs.data(), invlcut.data(), invrcut.data(), tyai.data(), la, Ni));
       if (ok &&
           PODHIP::launch(PODHIP::localenv_cb_kernel<KK_FLOAT, KK_ACC_FLOAT>,
               PODHIP::nblocks_for((long) Ni * nDes, 256), 256, 0, stream, cb.data(), D.data(),
@@ -2768,128 +2811,10 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
   }
 #endif
 
-  // 1) PCA + active cluster search
-  Kokkos::parallel_for("pca_and_active_clusters",
-    Kokkos::RangePolicy<DeviceType>(0, Ni),
-    KOKKOS_LAMBDA(const int i) {
-      const int typei = tyai[i];
-      const int ncdt  = typei * nDes;
-      const int ncct  = typei * nCls;
-
-      KK_ACC_FLOAT pcai = 0.0;
-      for (int m = 0; m < nDes; ++m) {
-        pcai += static_cast<KK_ACC_FLOAT>(proj[ncdt + m] * B[i + Ni * m]);
-      }
-      pca[i] = static_cast<KK_FLOAT>(pcai);
-
-      // lower_bound on redges[ncct + k], ks in [0, nCls-1]
-      int lo = 0, hi = nCls;
-      while (lo < hi) {
-        const int mid = (lo + hi) >> 1;
-        if (static_cast<KK_ACC_FLOAT>(redges[ncct + mid]) < pcai) lo = mid + 1;
-        else                           hi = mid;
-      }
-      const int ksi = lo;
-
-      // upper_bound on ledges[ncct + k], ke in [ks+1, min(ks+nActMax,nCls))
-      hi = ksi + nActMax;
-      if (hi > nCls) hi = nCls;
-      lo++;
-      while (lo < hi) {
-        const int mid = (lo + hi) >> 1;
-        if (static_cast<KK_ACC_FLOAT>(ledges[ncct + mid]) <= pcai) lo = mid + 1;
-        else                            hi = mid;
-      }
-
-      ks[i] = ksi;
-      kn[i] = lo - ksi;   // ke - ks
-    }
-  );
-
-  // 2) D, dD/dpca, Pk, ei, cp, U
-  Kokkos::parallel_for("D_dD_Pk_ei_cp_U",
-    Kokkos::RangePolicy<DeviceType>(0, Ni), KOKKOS_LAMBDA(const int i) {
-      const int kl    = ks[i];
-      const int kni   = kn[i];
-      const int typei = tyai[i];
-
-      const int nc    = nCoeff * typei;
-      const int kncct = kl + nCls * typei;
-      const int knc   = 1 + nc + kl * nDes;
-
-      KK_ACC_FLOAT sumfDi = 0.0;
-      KK_ACC_FLOAT S      = 0.0;
-      int kr = 0;               // reference cluster: largest weight
-      KK_FLOAT Dmax = 0.0;
-
-      const KK_FLOAT pcai = pca[i];
-      KK_FLOAT fcut, dfcut;
-      for (int k = 0; k < kni; ++k) {
-        const int kg = k + kncct;
-
-        const KK_FLOAT pc        = pcai - cent[kg];
-        const KK_FLOAT inv_rcut2 = (pc >= static_cast<KK_FLOAT>(0.0)) ? invrcut2[kg] : invlcut2[kg];
-
-        cluster_cutoff_hat(pc, inv_rcut2, fcut, dfcut);
-        //cluster_cutoff_poly_sq(pc, inv_rcut2, fcut, dfcut);
-
-        const KK_FLOAT invDk = static_cast<KK_FLOAT>(1.0) / (pc * pc + static_cast<KK_FLOAT>(1e-20));
-        const KK_FLOAT fDk   = fcut * invDk;
-        const KK_FLOAT dfDkdpc = static_cast<KK_FLOAT>(2.0) * pc * invDk * (dfcut - fDk);
-
-        const int idx = i + Ni * k;
-        D[idx]       = fDk;
-        dD_dpca[idx] = dfDkdpc;
-
-        sumfDi += static_cast<KK_ACC_FLOAT>(fDk);
-        S      += static_cast<KK_ACC_FLOAT>(dfDkdpc);
-        if (fDk > Dmax) { Dmax = fDk; kr = k; }
-      }
-      sumfDi = static_cast<KK_ACC_FLOAT>(1.0) / sumfDi;
-
-      // U = dE/dpca with the energies relative to the reference cluster r, as CPU
-      // EAPOD::peratom_local_environment_descriptors(): no cancelling terms of order E/pc
-      KK_ACC_FLOAT Er = 0.0;
-      for (int m = 0; m < nDes; ++m)
-        Er += static_cast<KK_ACC_FLOAT>(cefs[m + knc + kr*nDes] * B[i + Ni*m]);
-
-      KK_ACC_FLOAT eival = static_cast<KK_ACC_FLOAT>(cefs[nc]);
-      KK_ACC_FLOAT ud    = 0.0;
-      for (int k = 0; k < kni; ++k) {
-        const int idx = i + Ni * k;
-        const KK_FLOAT Pk = static_cast<KK_FLOAT>(static_cast<KK_ACC_FLOAT>(D[idx]) * sumfDi);
-        D[idx] = Pk;
-        if (k == kr) {
-          eival += Er * static_cast<KK_ACC_FLOAT>(Pk);
-          continue;
-        }
-        KK_ACC_FLOAT sumE = 0.0;
-        for (int m = 0; m < nDes; ++m)
-          sumE += static_cast<KK_ACC_FLOAT>(cefs[m + knc + k*nDes] * B[i + Ni*m]);
-        eival += sumE * static_cast<KK_ACC_FLOAT>(Pk);
-        ud += (static_cast<KK_ACC_FLOAT>(dD_dpca[idx]) - S * static_cast<KK_ACC_FLOAT>(Pk)) * (sumE - Er);
-      }
-      ei[i] = static_cast<KK_FLOAT>(eival);
-      U[i]  = static_cast<KK_FLOAT>(ud * sumfDi);
-  });
-
-  // 3) Environment force coefficients: O(Mdesc * nActiveClusters)
-  totIters = Ni * nDes;
-  Kokkos::parallel_for("base_env_coefficients",
-    Kokkos::RangePolicy<DeviceType>(0, totIters), KOKKOS_LAMBDA(const int idx) {
-      const int i     = idx % Ni;
-      const int m     = idx / Ni;
-      const int kl    = ks[i];
-      const int kni   = kn[i];
-      const int typei = tyai[i];
-      const int knc   = 1 + m + kl * nDes + nCoeff * typei;
-
-      KK_ACC_FLOAT sum = static_cast<KK_ACC_FLOAT>(U[i] * proj[m + nDes*typei]);
-      for (int k = 0; k < kni; ++k)
-        sum += static_cast<KK_ACC_FLOAT>(cefs[knc + k*nDes] * D[i + Ni*k]);
-
-      cb[i + Ni*m] = static_cast<KK_FLOAT>(sum);
-  });
+  pod_dispatch_int<1, POD_MAX_ACT_CLS>(nMaxActiveClusters, [&](auto NAC) {
+      constexpr int nac = decltype(NAC)::value;
+      this->template blockatom_local_environment_descriptors_impl<nac>(ei, cb, B, Ni);
+    });
 }
 
 template<class DeviceType>
@@ -3054,9 +2979,9 @@ void PairPODKokkos<DeviceType>::blockatom_energyforce(t_pod_1d l_ei, t_pod_1d l_
   lowcoord_zero(cb33, nl33, Ni, 4);
   lowcoord_zero(cb34, nl34, Ni, 5);
   lowcoord_zero(cb44, nl44, Ni, 6);
-  if ((nl33>0) && (Nij>3)) crossdesc_reduction(cb3, cb3, cb33, d3, d3, ind33l, ind33r, nl33, Ni);
-  if ((nl34>0) && (Nij>4)) crossdesc_reduction(cb3, cb4, cb34, d3, d4, ind34l, ind34r, nl34, Ni);
-  if ((nl44>0) && (Nij>5)) crossdesc_reduction(cb4, cb4, cb44, d4, d4, ind44l, ind44r, nl44, Ni);
+  if (nl33 > 0) crossdesc_reduction(cb3, cb3, cb33, d3, d3, ind33l, ind33r, nl33, Ni);
+  if (nl34 > 0) crossdesc_reduction(cb3, cb4, cb34, d3, d4, ind34l, ind34r, nl34, Ni);
+  if (nl44 > 0) crossdesc_reduction(cb4, cb4, cb44, d4, d4, ind44l, ind44r, nl44, Ni);
   lowcoord_zero(cb3, nl3, Ni, 2);
   lowcoord_zero(cb4, nl4, Ni, 3);
 
@@ -3179,7 +3104,7 @@ void PairPODKokkos<DeviceType>::blockatom_energyforce(t_pod_1d l_ei, t_pod_1d l_
     cb_strided(Ni);
     ensure_rbf(Nij);
     ensure_bspline(Nij);
-    allbody_forces(l_fij, cb2, Ni, Nij);
+    allbody_forces(cb2, Ni, Nij);
   }
 }
 
@@ -3232,8 +3157,8 @@ void PairPODKokkos<DeviceType>::tallyenergy(t_pod_1d l_ei, int istart, int Ni)
 
   // For global energy tally
   if (eflag_global) {
-    KK_FLOAT local_eng_vdwl = 0.0;
-    Kokkos::parallel_reduce("GlobalEnergyTally", Kokkos::RangePolicy<DeviceType>(0,Ni), KOKKOS_LAMBDA(int k, KK_FLOAT& update) {
+    KK_ACC_FLOAT local_eng_vdwl = 0.0;
+    Kokkos::parallel_reduce("GlobalEnergyTally", Kokkos::RangePolicy<DeviceType>(0,Ni), KOKKOS_LAMBDA(int k, KK_ACC_FLOAT& update) {
       update += l_ei(k);
     }, local_eng_vdwl);
 

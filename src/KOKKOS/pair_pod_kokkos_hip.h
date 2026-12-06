@@ -313,7 +313,9 @@ inline bool device_has_mfma()
 /* ----------------------------------------------------------------------
    radial basis followed by the projection with Phi, fused:
 
-   rbf(j, n) = sum_s rbft(j, s) Phi(s, n)   (and the same for drbf)
+   rbf(j, n) = sum_s rbft(j, s) Phi_p(s, n)   (and the same for drbf)
+
+   with the matrix Phi_p of the element pair p = ti(j)*nelements + tj(j) of the pair.
 
    one thread per pair; the ns raw radial functions are consumed as they are
    generated instead of being written to and read back from memory.  the
@@ -337,11 +339,15 @@ __global__ void __launch_bounds__(256) radialbasis_phi_kernel(T *__restrict__ rb
                                        const int ns, const int nrbfmax, const int Nij)
 {
   extern __shared__ char lds_raw[];
-  T *phi_s = reinterpret_cast<T *>(lds_raw);    // Phi(s, q0 + q) at s + ns*q
+  T *phi_s = reinterpret_cast<T *>(lds_raw);    // Phi_p(s, q0 + q) at s + ns*q + ns*nr*p
   const int nq = (nrbfmax + gridDim.y - 1) / gridDim.y;
   const int q0 = blockIdx.y * nq;
   const int nr = min(nq, nrbfmax - q0);
-  for (int t = threadIdx.x; t < ns * nr; t += blockDim.x) phi_s[t] = Phi[t + ns * q0];
+  const int nsr = ns * nr;
+  for (int t = threadIdx.x; t < nelements * nelements * nsr; t += blockDim.x) {
+    const int p = t / nsr;
+    phi_s[t] = Phi[(long) p * ns * ns + (t - p * nsr) + ns * q0];
+  }
   __syncthreads();
 
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
@@ -351,6 +357,7 @@ __global__ void __launch_bounds__(256) radialbasis_phi_kernel(T *__restrict__ rb
   const int itype = ti[n];
   const int jtype = tj[n];
   const int bc_base = (itype * nelements + jtype) * nbesselpars;
+  const T *phi_p = phi_s + (itype * nelements + jtype) * nsr;
 
   const T dij = pg.r(n);
   const T invdij = static_cast<T>(1.0) / dij;
@@ -383,7 +390,7 @@ __global__ void __launch_bounds__(256) radialbasis_phi_kernel(T *__restrict__ rb
 #pragma unroll
     for (int q = 0; q < MAX_RADIAL; q++)
       if (q < nr) {
-        const T phi = phi_s[s + ns * q];
+        const T phi = phi_p[s + ns * q];
         sum1[q] += static_cast<TA>(rv * phi);
         sum2[q] += static_cast<TA>(dv * phi);
       }
@@ -439,7 +446,7 @@ bool radialbasis_phi(hipStream_t stream, T *rbf, T *drbf, const PairGeom<T> &pg,
   // groups of at most MAX_RADIAL outputs, of equal size
   const int ng = (nrbfmax + MAX_RADIAL - 1) / MAX_RADIAL;
   const int nq = (nrbfmax + ng - 1) / ng;
-  const size_t lds = (size_t) ns * nq * sizeof(T);
+  const size_t lds = (size_t) nelements * nelements * ns * nq * sizeof(T);
   if (lds > 65536) return false;
   hipLaunchKernelGGL(HIP_KERNEL_NAME(radialbasis_phi_kernel<T, TA>),
                      dim3(nblocks_for(Nij, 256), ng), dim3(256), lds, stream, rbf, drbf, pg, rin, invrdiff, rs0, rs1, ds0, ds1,
@@ -3066,7 +3073,58 @@ struct LocalEnvArgs {
   int dpp;    // 1: wave sums of localenv_wave_kernel with DPP
   const int *numij = nullptr;    // pair counts for pod_lowcoord() (localenv_wave_kernel)
   int ps = 0;
+  // the gate, as pod_local_gate(): kernel parameter of each cluster (T), cutoff type
+  // (0 hat, 1 C-infinity) and kernel type (0 1/(pc^2 + kpar), 1 exp(-kpar pc^2))
+  const void *kpar = nullptr;
+  int ctype = 0, ktype = 0;
 };
+
+// unnormalized weight w of an active cluster and dw/dpc, as pod_local_gate() and
+// EAPOD::local_gate(): w = f(pc inv_rc) g(pc), with the cluster cutoff f and the kernel g
+template <typename T>
+__device__ __forceinline__ void lenv_weight(const T pc, const T inv_rc, const T kp,
+                                            const int ctype, const int ktype, T &w, T &dw)
+{
+  const T one = static_cast<T>(1.0);
+  const T s = pc * inv_rc;
+  T f, dfds;
+  if (ctype == 1) {
+    // pod_cluster_cutoff_smooth()
+    const T as = fabs(s);
+    f = (as == static_cast<T>(0.0)) ? one : static_cast<T>(0.0);
+    dfds = static_cast<T>(0.0);
+    if ((as > static_cast<T>(0.0)) && (as < one)) {
+      const T r = one / (as * (one - as));
+      const T it = as * r;
+      const T is = (one - as) * r;
+      const T e = it - is;
+      if (e <= static_cast<T>(80.0)) {
+        f = one / (one + exp(e));
+        const T dfdt = f * (one - f) * (it * it + is * is);
+        dfds = (s > static_cast<T>(0.0)) ? -dfdt : dfdt;
+      }
+    }
+  } else {
+    // pod_cluster_cutoff_hat(): (1 - s^4)^6
+    const T y = s * s;
+    const T omy = one - y * y;
+    const T omy2 = omy * omy;
+    const T omy5 = omy2 * omy2 * omy;
+    f = omy5 * omy;
+    dfds = static_cast<T>(-24.0) * s * y * omy5;
+  }
+  const T pc2 = pc * pc;
+  T g, h;    // dg/dpc = -2 pc g h
+  if (ktype == 1) {
+    h = kp;
+    g = exp(-pc2 * h);
+  } else {
+    g = one / (pc2 + kp);
+    h = g;
+  }
+  w = f * g;
+  dw = g * (dfds * inv_rc - static_cast<T>(2.0) * pc * h * f);
+}
 
 template <typename T, typename TA>
 __global__ void __launch_bounds__(256)
@@ -3110,13 +3168,14 @@ __global__ void __launch_bounds__(256)
                          T *U, const T *pca, const int *__restrict__ ks,
                          const int *__restrict__ kn, const T *__restrict__ B,
                          const T *__restrict__ cent, const T *__restrict__ cefs,
-                         const T *__restrict__ invlcut2, const T *__restrict__ invrcut2,
+                         const T *__restrict__ invlcut, const T *__restrict__ invrcut,
                          const int *__restrict__ typeai, const LocalEnvArgs a, const int Ni)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= Ni) return;
   const int nCls = a.nCls, nDes = a.nDes;
   const int kl = ks[i], kni = kn[i], typei = typeai[i];
+  const T *kpar = static_cast<const T *>(a.kpar);
   const int nc = a.nCoeff * typei;
   const int kncct = kl + nCls * typei;
   const int knc = 1 + nc + kl * nDes;
@@ -3127,16 +3186,9 @@ __global__ void __launch_bounds__(256)
   for (int k = 0; k < kni; ++k) {
     const int kg = k + kncct;
     const T pc = pcai - cent[kg];
-    const T inv_rcut2 = (pc >= static_cast<T>(0.0)) ? invrcut2[kg] : invlcut2[kg];
-    // cluster_cutoff_hat()
-    const T y2 = (pc * pc) * inv_rcut2;
-    const T omy = static_cast<T>(1.0) - y2 * y2;
-    const T omy2 = omy * omy;
-    const T fcut = omy2 * omy2;
-    const T dfcut = static_cast<T>(-8.0) * inv_rcut2 * y2 * omy2 * omy;
-    const T invDk = static_cast<T>(1.0) / (pc * pc + static_cast<T>(1e-20));
-    const T fDk = fcut * invDk;
-    const T dfDkdpc = static_cast<T>(2.0) * pc * invDk * (dfcut - fDk);
+    const T inv_rc = (pc >= static_cast<T>(0.0)) ? invrcut[kg] : invlcut[kg];
+    T fDk, dfDkdpc;
+    lenv_weight(pc, inv_rc, kpar[kg], a.ctype, a.ktype, fDk, dfDkdpc);
     D[i + Ni * k] = fDk;
     dD_dpca[i + Ni * k] = dfDkdpc;
     sumfDi += static_cast<TA>(fDk);
@@ -3156,7 +3208,7 @@ __global__ void __launch_bounds__(256)
   TA ud = 0.0;
   for (int k = 0; k < kni; ++k) {
     const int idx = i + Ni * k;
-    const T Pk = static_cast<T>(static_cast<TA>(D[idx]) * sumfDi);
+    const T Pk = (kni == 1) ? static_cast<T>(1.0) : static_cast<T>(static_cast<TA>(D[idx]) * sumfDi);
     D[idx] = Pk;
     if (k == kr) {
       eival += Er * static_cast<TA>(Pk);
@@ -3169,7 +3221,7 @@ __global__ void __launch_bounds__(256)
     ud += (static_cast<TA>(dD_dpca[idx]) - S * static_cast<TA>(Pk)) * (sumE - Er);
   }
   ei[i] = static_cast<T>(eival);
-  U[i] = static_cast<T>(ud * sumfDi);
+  U[i] = (kni == 1) ? static_cast<T>(0.0) : static_cast<T>(ud * sumfDi);    // P = 1 with one cluster
 }
 
 // split versions of the two kernels above: each block handles 64 atoms with
@@ -3229,7 +3281,7 @@ __global__ void __launch_bounds__(256)
                                T *U, const T *pca, const int *__restrict__ ks,
                                const int *__restrict__ kn, const T *__restrict__ B,
                                const T *__restrict__ cent, const T *__restrict__ cefs,
-                               const T *__restrict__ invlcut2, const T *__restrict__ invrcut2,
+                               const T *__restrict__ invlcut, const T *__restrict__ invrcut,
                                const int *__restrict__ typeai, const LocalEnvArgs a,
                                const int Ni)
 {
@@ -3260,19 +3312,14 @@ __global__ void __launch_bounds__(256)
   TA sumfDi = 0.0, S = 0.0;
   int kr = 0;    // reference cluster: largest weight
   T Dmax = 0.0;
+  const T *kpar = static_cast<const T *>(a.kpar);
   const T pcai = pca[i];
   for (int k = 0; k < kni; ++k) {
     const int kg = k + kncct;
     const T pc = pcai - cent[kg];
-    const T inv_rcut2 = (pc >= static_cast<T>(0.0)) ? invrcut2[kg] : invlcut2[kg];
-    const T y2 = (pc * pc) * inv_rcut2;
-    const T omy = static_cast<T>(1.0) - y2 * y2;
-    const T omy2 = omy * omy;
-    const T fcut = omy2 * omy2;
-    const T dfcut = static_cast<T>(-8.0) * inv_rcut2 * y2 * omy2 * omy;
-    const T invDk = static_cast<T>(1.0) / (pc * pc + static_cast<T>(1e-20));
-    const T fDk = fcut * invDk;
-    const T dfDkdpc = static_cast<T>(2.0) * pc * invDk * (dfcut - fDk);
+    const T inv_rc = (pc >= static_cast<T>(0.0)) ? invrcut[kg] : invlcut[kg];
+    T fDk, dfDkdpc;
+    lenv_weight(pc, inv_rc, kpar[kg], a.ctype, a.ktype, fDk, dfDkdpc);
     D[i + Ni * k] = fDk;
     dD_dpca[i + Ni * k] = dfDkdpc;
     sumfDi += static_cast<TA>(fDk);
@@ -3293,13 +3340,13 @@ __global__ void __launch_bounds__(256)
     TA sumE = part_s[0][k][la];
     for (int q = 1; q < LP; q++) sumE += part_s[q][k][la];
     const int idx = i + Ni * k;
-    const T Pk = static_cast<T>(static_cast<TA>(D[idx]) * sumfDi);
+    const T Pk = (kni == 1) ? static_cast<T>(1.0) : static_cast<T>(static_cast<TA>(D[idx]) * sumfDi);
     D[idx] = Pk;
     eival += sumE * static_cast<TA>(Pk);
     ud += (static_cast<TA>(dD_dpca[idx]) - S * static_cast<TA>(Pk)) * (sumE - Er);    // zero for k = kr
   }
   ei[i] = static_cast<T>(eival);
-  U[i] = static_cast<T>(ud * sumfDi);
+  U[i] = (kni == 1) ? static_cast<T>(0.0) : static_cast<T>(ud * sumfDi);    // P = 1 with one cluster
 }
 
 template <typename T, typename TA>
@@ -3356,8 +3403,8 @@ __global__ void __launch_bounds__(64)
                          const DescArgs<T> g_in, const T *__restrict__ sumU,
                          const T *__restrict__ proj, const T *__restrict__ ledges,
                          const T *__restrict__ redges, const T *__restrict__ cent,
-                         const T *__restrict__ cefs, const T *__restrict__ invlcut2,
-                         const T *__restrict__ invrcut2, const int *__restrict__ typeai,
+                         const T *__restrict__ cefs, const T *__restrict__ invlcut,
+                         const T *__restrict__ invrcut, const int *__restrict__ typeai,
                          const LocalEnvArgs a_in, const int nl2_in, const int nl3_in,
                          const int sa_in, const int sm_in)
 {
@@ -3380,6 +3427,7 @@ __global__ void __launch_bounds__(64)
   const int sa = HF ? PodHf::nDes : sa_in, sm = HF ? 1 : sm_in;
   extern __shared__ char lds_raw[];
   const int nDes = a.nDes, nCls = a.nCls;
+  const T *kpar = static_cast<const T *>(a.kpar);
   T *d_s = reinterpret_cast<T *>(lds_raw);    // descriptors of atom i
   T *u_s = d_s + nDes;                        // sumU of atom i: [m][q][e]
   const int i = blockIdx.x;
@@ -3391,14 +3439,15 @@ __global__ void __launch_bounds__(64)
 
   // PRE: lane c holds the edges, centroid and cutoffs of cluster c; lane m (and m + 64) the
   // projection of descriptor m
-  T re = T(0), le = T(0), ce = T(0), irc = T(0), ilc = T(0), pv[2] = {T(0), T(0)};
+  T re = T(0), le = T(0), ce = T(0), irc = T(0), ilc = T(0), kpc = T(0), pv[2] = {T(0), T(0)};
   if (PRE) {
     if (lane < nCls) {
       re = redges[ncct + lane];
       le = ledges[ncct + lane];
       ce = cent[ncct + lane];
-      irc = invrcut2[ncct + lane];
-      ilc = invlcut2[ncct + lane];
+      irc = invrcut[ncct + lane];
+      ilc = invlcut[ncct + lane];
+      kpc = kpar[ncct + lane];
     }
 #pragma unroll
     for (int q = 0; q < 2; q++)
@@ -3512,27 +3561,23 @@ __global__ void __launch_bounds__(64)
     Dk[k] = dDk[k] = Pk[k] = T(0);
     if (k < kni) {
       const int kg = k + kncct;
-      T ck, irk, ilk;
+      T ck, irk, ilk, kpk;
       if (PRE && (kl + k < nCls)) {
         ck = __shfl(ce, kl + k);
         irk = __shfl(irc, kl + k);
         ilk = __shfl(ilc, kl + k);
+        kpk = __shfl(kpc, kl + k);
       } else {
         ck = cent[kg];
-        irk = invrcut2[kg];
-        ilk = invlcut2[kg];
+        irk = invrcut[kg];
+        ilk = invlcut[kg];
+        kpk = kpar[kg];
       }
       const T pc = pcaiT - ck;
-      const T inv_rcut2 = (pc >= static_cast<T>(0.0)) ? irk : ilk;
-      const T y2 = (pc * pc) * inv_rcut2;
-      const T omy = static_cast<T>(1.0) - y2 * y2;
-      const T omy2 = omy * omy;
-      const T fcut = omy2 * omy2;
-      const T dfcut = static_cast<T>(-8.0) * inv_rcut2 * y2 * omy2 * omy;
-      const T invDk = static_cast<T>(1.0) / (pc * pc + static_cast<T>(1e-20));
-      const T fDk = fcut * invDk;
+      const T inv_rc = (pc >= static_cast<T>(0.0)) ? irk : ilk;
+      T fDk;
+      lenv_weight(pc, inv_rc, kpk, a.ctype, a.ktype, fDk, dDk[k]);
       Dk[k] = fDk;
-      dDk[k] = static_cast<T>(2.0) * pc * invDk * (dfcut - fDk);
       sumfDi += static_cast<TA>(fDk);
       S += static_cast<TA>(dDk[k]);
       if (static_cast<float>(fDk) > Dmax) {
@@ -3553,14 +3598,14 @@ __global__ void __launch_bounds__(64)
 #pragma unroll
   for (int k = 0; k < KM; k++)
     if (k < kni) {
-      Pk[k] = static_cast<T>(static_cast<TA>(Dk[k]) * sumfDi);
+      Pk[k] = (kni == 1) ? static_cast<T>(1.0) : static_cast<T>(static_cast<TA>(Dk[k]) * sumfDi);
       eival += sumE[k] * static_cast<TA>(Pk[k]);
       ud += (static_cast<TA>(dDk[k]) - S * static_cast<TA>(Pk[k])) * (sumE[k] - Er);
     }
   if (lane == 0) ei[i] = static_cast<T>(eival);
 
   // force coefficients of the descriptors, as localenv_cb_kernel
-  const T Ui = static_cast<T>(ud * sumfDi);
+  const T Ui = (kni == 1) ? static_cast<T>(0.0) : static_cast<T>(ud * sumfDi);    // P = 1 with one cluster
   if (PRE) {
 #pragma unroll
     for (int q = 0; q < 2; q++) {
@@ -3593,7 +3638,7 @@ __global__ void __launch_bounds__(64)
 template <typename T, typename TA>
 bool localenv_wave(hipStream_t stream, T *ei, T *cb, const T *B, const DescArgs<T> &g,
                    const T *sumU, const T *proj, const T *ledges, const T *redges, const T *cent,
-                   const T *cefs, const T *invlcut2, const T *invrcut2, const int *typeai,
+                   const T *cefs, const T *invlcut, const T *invrcut, const int *typeai,
                    const LocalEnvArgs &a, int nl2, int nl3, int Ni, int sa, int sm,
                    bool pre = false, bool hf = false)
 {
@@ -3607,7 +3652,7 @@ bool localenv_wave(hipStream_t stream, T *ei, T *cb, const T *B, const DescArgs<
   if (lds > 65536) return false;
 #define LMP_POD_LENV_WAVE1(KMV, PREV, H)                                                        \
   return launch(localenv_wave_kernel<T, TA, KMV, PREV, H>, Ni, 64, lds, stream, ei, cb, B, g,    \
-                sumU, proj, ledges, redges, cent, cefs, invlcut2, invrcut2, typeai, a, nl2, nl3, \
+                sumU, proj, ledges, redges, cent, cefs, invlcut, invrcut, typeai, a, nl2, nl3, \
                 sa, sm)
 #define LMP_POD_LENV_WAVE(KMV, PREV) LMP_POD_LENV_WAVE1(KMV, PREV, false)
   // the preloaded tables only with up to 4 active clusters: with 8 the kernel needs 110

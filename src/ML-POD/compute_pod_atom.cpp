@@ -34,7 +34,7 @@ enum { SCALAR, VECTOR, ARRAY };
 ComputePODAtom::ComputePODAtom(LAMMPS *lmp, int narg, char **arg) :
     Compute(lmp, narg, arg), list(nullptr), podptr(nullptr), pod(nullptr), tmpmem(nullptr),
     rij(nullptr), elements(nullptr), map(nullptr), ai(nullptr), aj(nullptr), ti(nullptr),
-    tj(nullptr), uqmetrics(nullptr)
+    tj(nullptr)
 {
   int nargmin = 6;
 
@@ -44,12 +44,6 @@ ComputePODAtom::ComputePODAtom(LAMMPS *lmp, int narg, char **arg) :
   std::string coeff_file = std::string(arg[4]);    // coefficient input file
   podptr = new EAPOD(lmp, pod_file, coeff_file);
 
-  if (podptr->uncertaintyflag) {
-    memory->destroy(uqmetrics);
-    int tmpmemuq = 5*podptr->nClusters + podptr->nComponents + 3*podptr->Mdesc + 9;
-    memory->create(uqmetrics, tmpmemuq, "compute_pod_atom:unc");
-  }
-
   int ntypes = atom->ntypes;
   memory->create(map, ntypes + 1, "compute_pod_atom:map");
   map_element2type(narg - 5, arg + 5, podptr->nelements);
@@ -58,8 +52,8 @@ ComputePODAtom::ComputePODAtom(LAMMPS *lmp, int narg, char **arg) :
   nmax = 0;
   nijmax = 0;
 
-  if (podptr->uncertaintyflag) size_peratom_cols = 9;
-  else                         size_peratom_cols = podptr->Mdesc * podptr->nClusters;
+  if (podptr->uncertaintyflag == 1) size_peratom_cols = 10;
+  else                              size_peratom_cols = podptr->Mdesc * podptr->nClusters;
   peratom_flag = 1;
 }
 
@@ -71,7 +65,6 @@ ComputePODAtom::~ComputePODAtom()
     for (int i = 0; i < atom->ntypes; i++) delete[] elements[i];
     delete[] elements;
   }
-  memory->destroy(uqmetrics);
   memory->destroy(map);
   memory->destroy(pod);
   delete podptr;
@@ -111,15 +104,16 @@ void ComputePODAtom::compute_peratom()
 
   // grow pod array if necessary
 
-  if (atom->natoms > nmax) {
+  if (atom->nmax > nmax) {
     memory->destroy(pod);
-    nmax = atom->natoms;
-    size_array_rows = nmax;
-    memory->create(pod, size_array_rows, size_peratom_cols, "pod/atom:pod");
+    nmax = atom->nmax;
+    //size_array_rows = nmax;
+    memory->create(pod, nmax, size_peratom_cols, "pod/atom:pod");
     array_atom = pod;
   }
 
-  for (int i = 0; i < atom->natoms; i++)
+  const int nlocal = atom->nlocal;
+  for (int i = 0; i < nlocal; i++)
     for (int icoeff = 0; icoeff < size_peratom_cols; icoeff++) {
       pod[i][icoeff] = 0.0;
     }
@@ -130,6 +124,7 @@ void ComputePODAtom::compute_peratom()
 
   double **x = atom->x;
   int **firstneigh = list->firstneigh;
+  int *mask = atom->mask;
   int *numneigh = list->numneigh;
   int *type = atom->type;
   int *ilist = list->ilist;
@@ -139,7 +134,7 @@ void ComputePODAtom::compute_peratom()
   int Mdesc = podptr->Mdesc;
   bool eapod = podptr->eapod;
   bool localeapod = podptr->localeapod;
-  bool uncertaintyflag = podptr->uncertaintyflag;
+  int uncertaintyflag = podptr->uncertaintyflag;
   double **rcutsq = podptr->rcutsq;
 
   // determine the maximum number of neighbor list candidates for all local atoms
@@ -164,33 +159,33 @@ void ComputePODAtom::compute_peratom()
 
   for (int ii = 0; ii < inum; ii++) {
     int i = ilist[ii];
-
+    if (!(mask[i] & groupbit)) continue;
     // get neighbor list for atom i
     lammpsNeighborList(x, firstneigh, atom->tag, type, numneigh, rcutsq, nelements, i);
+    if (nij == 0) continue;
+    // peratom base descriptors
+    double *bd  = &podptr->bd[0];
+    double *bdd = &podptr->bdd[0];
+    podptr->peratombase_descriptors(bd, bdd, rij, tmpmem, ti, tj, nij);
 
-    if (nij > 0) {
-      double *bd  = &podptr->bd[0];
-      double *bdd = &podptr->bdd[0];
-      podptr->peratombase_descriptors(bd, bdd, rij, tmpmem, ti, tj, nij);
-
-      if (uncertaintyflag) {
-        podptr->peratom_uncertainty(uqout, bd, bdd, nij, uqmetrics, ti);
-        for (int m = 0; m < 9; m++) pod[i][m] = uqout[m];
-      }
-      else if (eapod) {
-        double *pd  = &podptr->pd[0];
-        double *pdd = &podptr->pdd[0];
-        if (localeapod)
-          podptr->peratomlocalenvironment_descriptors(pd, pdd, bd, bdd, tmpmem, ti[0], nij);
-        else
-          podptr->peratomenvironment_descriptors(pd, pdd, bd, bdd, tmpmem, ti[0], nij);
-        for (int k = 0; k < nClusters; k++)
-          for (int m = 0; m < Mdesc; m++)
-            pod[i][m + Mdesc * k] = pd[k] * bd[m];
-      }
-      else {
-        for (int m = 0; m < Mdesc; m++) pod[i][m] = bd[m];
-      }
+    if (uncertaintyflag) {
+      double *tm = podptr->uq_scratch(nij);
+      podptr->peratom_uncertainty(uqout, bd, bdd, nij, tm, ti);
+      for (int m = 0; m < size_peratom_cols; m++) pod[i][m] = uqout[m];
+    }
+    else if (eapod) {
+      double *pd  = &podptr->pd[0];
+      double *pdd = &podptr->pdd[0];
+      if (localeapod)
+        podptr->peratomlocalenvironment_descriptors(pd, pdd, bd, bdd, tmpmem, ti[0], nij);
+      else
+        podptr->peratomenvironment_descriptors(pd, pdd, bd, bdd, tmpmem, ti[0], nij);
+      for (int k = 0; k < nClusters; k++)
+        for (int m = 0; m < Mdesc; m++)
+          pod[i][m + Mdesc * k] = pd[k] * bd[m];
+    }
+    else {
+      for (int m = 0; m < Mdesc; m++) pod[i][m] = bd[m];
     }
   }
 }
