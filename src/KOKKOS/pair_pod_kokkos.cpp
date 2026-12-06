@@ -2772,7 +2772,8 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
       if (!PODHIP::localenv_wave<KK_FLOAT, KK_ACC_FLOAT>(Kokkos::HIP().hip_stream(), ei.data(),
               cb.data(), B.data(), g, sumU.data(), proj.data(), ledges.data(), redges.data(),
               cent.data(), cefs.data(), invlcut.data(), invrcut.data(), tyai.data(), la, nl2,
-              nl3, Ni, nDes, 1, (hip_flags & HIP_LENV_PRE) != 0, hf_sizes(lenv_nij)))
+              nl3, Ni, nDes, 1, (hip_flags & HIP_LENV_PRE) != 0,
+              hf_sizes(lenv_nij) && (clusterCutoffType == 0) && (clusterKernelType == 0)))
         error->one(FLERR, "pair pod/kk: the native local EA-POD kernel failed");
       return;
     }
