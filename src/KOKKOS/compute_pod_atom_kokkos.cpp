@@ -129,7 +129,7 @@ void ComputePODAtomKokkos<DeviceType>::setup_engine()
     MemKK::realloc_kokkos(d, name, ne, ne);
     auto h = Kokkos::create_mirror_view(d);
     for (int i = 0; i < ne; i++)
-      for (int j = 0; j < ne; j++) h(i, j) = src[i][j];
+      for (int j = 0; j < ne; j++) h(i, j) = static_cast<KK_FLOAT>(src[i][j]);
     Kokkos::deep_copy(d, h);
   };
   copy2d(podkk->rin,      podptr->rin,      "pod/atom/kk:rin");
@@ -419,7 +419,7 @@ void ComputePODAtomKokkos<DeviceType>::fill_cb(int w, int Ni)
           c = proj(M*typei + j) * U(n);
         }
       }
-      cb(n + Ni*j) = c;
+      cb(n + Ni*j) = static_cast<KK_FLOAT>(c);
     });
 }
 
