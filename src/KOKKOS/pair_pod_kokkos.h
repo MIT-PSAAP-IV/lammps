@@ -34,33 +34,37 @@ namespace LAMMPS_NS {
 KOKKOS_INLINE_FUNCTION void pod_cluster_cutoff_hat(const KK_FLOAT s, KK_FLOAT &f, KK_FLOAT &dfds)
 {
   const KK_FLOAT y = s * s;
-  const KK_FLOAT omy = 1.0 - y * y;
+  const KK_FLOAT omy = static_cast<KK_FLOAT>(1.0) - y * y;
   const KK_FLOAT omy2 = omy * omy;
   const KK_FLOAT omy5 = omy2 * omy2 * omy;
   f = omy5 * omy;
-  dfds = -24.0 * s * y * omy5;
+  dfds = static_cast<KK_FLOAT>(-24.0) * s * y * omy5;
 }
 
 KOKKOS_INLINE_FUNCTION void pod_cluster_cutoff_smooth(const KK_FLOAT s, KK_FLOAT &f, KK_FLOAT &dfds)
 {
+  const KK_FLOAT one = 1.0;
   const KK_FLOAT as = Kokkos::fabs(s);
-  f = (as == 0.0) ? 1.0 : 0.0;
+  f = (as == static_cast<KK_FLOAT>(0.0)) ? one : static_cast<KK_FLOAT>(0.0);
   dfds = 0.0;
-  if ((as == 0.0) || (as >= 1.0)) return;
-  const KK_FLOAT r = 1.0 / (as * (1.0 - as));
+  if ((as == static_cast<KK_FLOAT>(0.0)) || (as >= one)) return;
+  const KK_FLOAT r = one / (as * (one - as));
   const KK_FLOAT it = as * r;            // 1/t
-  const KK_FLOAT is = (1.0 - as) * r;    // 1/(1-t)
+  const KK_FLOAT is = (one - as) * r;    // 1/(1-t)
   const KK_FLOAT a = it - is;
-  if (a > 80.0) return;
-  f = 1.0 / (1.0 + Kokkos::exp(a));
-  const KK_FLOAT dfdt = f * (1.0 - f) * (it * it + is * is);
-  dfds = (s > 0.0) ? -dfdt : dfdt;
+  if (a > static_cast<KK_FLOAT>(80.0)) return;
+  f = one / (one + Kokkos::exp(a));
+  const KK_FLOAT dfdt = f * (one - f) * (it * it + is * is);
+  dfds = (s > static_cast<KK_FLOAT>(0.0)) ? -dfdt : dfdt;
 }
 
 // gate along the one-dimensional latent axis, shared by pair pod/kk and compute pod/atom/kk
 // same as EAPOD::local_gate
 // P[k] and dP[k] = dP_k/dpca for the active clusters ks..ks+kn-1 (at most nac)
 // ctype 0 = hat, 1 = C-infinity cutoff; ktype 0 = 1/(pc^2 + eps^2), 1 = Gaussian.
+// the row of the cluster r of largest weight is dP_r = (w'_r Q_r - P_r S'_r) / S with
+// Q_r = sum_{k!=r} P_k and S'_r = sum_{k!=r} w'_k, without the terms of order 1/pc^3 that
+// cancel in w'_r - P_r S' next to a centroid (see EAPOD::local_gate)
 template <class View>
 KOKKOS_INLINE_FUNCTION int pod_local_gate(const KK_ACC_FLOAT pca, const int ncct, const int K, const int nac,
                                           const View &ledges, const View &redges, const View &cent,
@@ -71,7 +75,7 @@ KOKKOS_INLINE_FUNCTION int pod_local_gate(const KK_ACC_FLOAT pca, const int ncct
   int lo = 0, hi = K;
   while (lo < hi) {
     const int mid = (lo + hi) >> 1;
-    if (redges(ncct + mid) < pca) lo = mid + 1;
+    if (static_cast<KK_ACC_FLOAT>(redges(ncct + mid)) < pca) lo = mid + 1;
     else hi = mid;
   }
   ks = lo;
@@ -79,7 +83,7 @@ KOKKOS_INLINE_FUNCTION int pod_local_gate(const KK_ACC_FLOAT pca, const int ncct
   lo = ks + 1;
   while (lo < hi) {
     const int mid = (lo + hi) >> 1;
-    if (ledges(ncct + mid) <= pca) lo = mid + 1;
+    if (static_cast<KK_ACC_FLOAT>(ledges(ncct + mid)) <= pca) lo = mid + 1;
     else hi = mid;
   }
   const int kn = lo - ks;
@@ -90,11 +94,12 @@ KOKKOS_INLINE_FUNCTION int pod_local_gate(const KK_ACC_FLOAT pca, const int ncct
   }
 
   KK_ACC_FLOAT S = 0, dS = 0;
+  int kr = 0;
   for (int k = 0; k < kn; k++) {
     const int kg = ncct + ks + k;
-    const KK_ACC_FLOAT pc = pca - cent(kg);
+    const KK_FLOAT pc = static_cast<KK_FLOAT>(pca - static_cast<KK_ACC_FLOAT>(cent(kg)));
     const KK_FLOAT pc2 = pc * pc;
-    const KK_FLOAT inv_rc = (pc >= 0.0) ? invr(kg) : invl(kg);
+    const KK_FLOAT inv_rc = (pc >= static_cast<KK_FLOAT>(0.0)) ? invr(kg) : invl(kg);
     KK_FLOAT fcut, dfds;
     if (ctype == 1) pod_cluster_cutoff_smooth(pc * inv_rc, fcut, dfds);
     else pod_cluster_cutoff_hat(pc * inv_rc, fcut, dfds);
@@ -103,18 +108,27 @@ KOKKOS_INLINE_FUNCTION int pod_local_gate(const KK_ACC_FLOAT pca, const int ncct
       h = kpar(kg);
       g = Kokkos::exp(-pc2 * h);
     } else {
-      g = 1.0 / (pc2 + kpar(kg));
+      g = static_cast<KK_FLOAT>(1.0) / (pc2 + kpar(kg));
       h = g;
     }
     P[k] = fcut * g;
-    dP[k] = g * (dfds * inv_rc - 2.0 * pc * h * fcut);
-    S += P[k];
-    dS += dP[k];
+    dP[k] = g * (dfds * inv_rc - static_cast<KK_FLOAT>(2.0) * pc * h * fcut);
+    S += static_cast<KK_ACC_FLOAT>(P[k]);
+    dS += static_cast<KK_ACC_FLOAT>(dP[k]);
+    if (P[k] > P[kr]) kr = k;
   }
-  const KK_ACC_FLOAT invS = 1.0 / S;
+  const KK_ACC_FLOAT invS = static_cast<KK_ACC_FLOAT>(1.0) / S;
+  KK_ACC_FLOAT Qr = 0, dSr = 0;
   for (int k = 0; k < kn; k++) {
-    P[k] *= invS;
-    dP[k] = (dP[k] - P[k] * dS) * invS;
+    P[k] = static_cast<KK_FLOAT>(static_cast<KK_ACC_FLOAT>(P[k]) * invS);
+    if (k != kr) {
+      Qr += static_cast<KK_ACC_FLOAT>(P[k]);
+      dSr += static_cast<KK_ACC_FLOAT>(dP[k]);
+    }
+  }
+  for (int k = 0; k < kn; k++) {
+    const KK_ACC_FLOAT Pk = static_cast<KK_ACC_FLOAT>(P[k]), dPk = static_cast<KK_ACC_FLOAT>(dP[k]);
+    dP[k] = static_cast<KK_FLOAT>(((k == kr) ? (dPk * Qr - Pk * dSr) : (dPk - Pk * dS)) * invS);
   }
   return kn;
 }
@@ -130,22 +144,23 @@ template <class View, class IView> struct PodBsplineGate {
                                         int &ks) const
   {
     const int xo = (K + 2) * typei;
-    if ((pca < x(xo)) || (pca >= x(xo + K + 1))) {
-      ks = (pca < x(xo)) ? 0 : K - 1;
+    const KK_ACC_FLOAT x0 = static_cast<KK_ACC_FLOAT>(x(xo));
+    if ((pca < x0) || (pca >= static_cast<KK_ACC_FLOAT>(x(xo + K + 1)))) {
+      ks = (pca < x0) ? 0 : K - 1;
       P[0] = 1.0;
       dP[0] = 0.0;
       return 1;
     }
     const int nc = ncell(typei);
-    int c = static_cast<int>((pca - x(xo)) * invd(typei));
+    int c = static_cast<int>((pca - x0) * static_cast<KK_ACC_FLOAT>(invd(typei)));
     c = (c < 0) ? 0 : ((c > nc - 1) ? nc - 1 : c);
     int ii = tab(ncellmax * typei + c);
-    while ((ii < K) && (pca >= x(xo + ii + 1))) ii++;
+    while ((ii < K) && (pca >= static_cast<KK_ACC_FLOAT>(x(xo + ii + 1)))) ii++;
 
     const int i = ii - 1;
     const int io = (K + 1) * typei + ii;
     const KK_FLOAT ih = invh(io);
-    const KK_FLOAT u = (pca - x(xo + ii)) * ih;
+    const KK_FLOAT u = static_cast<KK_FLOAT>(pca - static_cast<KK_ACC_FLOAT>(x(xo + ii))) * ih;
     ks = (i - 1 > 0) ? i - 1 : 0;
     const int kn = ((i + 2 < K - 1) ? i + 2 : K - 1) - ks + 1;
     for (int k = 0; k < kn; k++) P[k] = dP[k] = 0.0;
@@ -154,7 +169,8 @@ template <class View, class IView> struct PodBsplineGate {
       int k = i - 1 + b;
       k = ((k < 0) ? 0 : ((k > K - 1) ? K - 1 : k)) - ks;
       P[k] += coef(a) + u * (coef(a + 1) + u * (coef(a + 2) + u * coef(a + 3)));
-      dP[k] += (coef(a + 1) + u * (2.0 * coef(a + 2) + 3.0 * u * coef(a + 3))) * ih;
+      dP[k] += (coef(a + 1) + u * (static_cast<KK_FLOAT>(2.0) * coef(a + 2) +
+                                   static_cast<KK_FLOAT>(3.0) * u * coef(a + 3))) * ih;
     }
     return kn;
   }

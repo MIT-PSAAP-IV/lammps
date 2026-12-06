@@ -1138,6 +1138,11 @@ inline void EAPOD::find_active_clusters(double pca, double* ledges, double* redg
 }
 
 // gate for the 1-D latent space
+// P_k = w_k / S and dP_k/dpca = (w'_k - P_k S') / S with w_k = fcut_k g_k, S = sum_k w_k, S' = sum_k w'_k.
+// for an atom next to the centroid of cluster r the inverse-square kernel without softening has
+// w_r ~ 1/pc^2 and w'_r ~ 1/pc^3, and w'_r - P_r S' loses all digits of order 1/pc^3 (the error of dP_r
+// grows like 1/pc).  with Q_r = sum_{k!=r} P_k = 1 - P_r and S'_r = sum_{k!=r} w'_k the same row is
+// dP_r = (w'_r Q_r - P_r S'_r) / S, which has no cancelling terms; r is the cluster of largest weight
 inline int EAPOD::local_gate(double pca, int typei, double *P, double *dP, int &ks) const
 {
   if (gateType == 1) return bspline_gate(pca, typei, P, dP, ks);
@@ -1154,6 +1159,7 @@ inline int EAPOD::local_gate(double pca, int typei, double *P, double *dP, int &
   }
 
   double S = 0.0, dS = 0.0;
+  int kr = 0;
   for (int k = 0; k < kn; k++) {
     const int kg = ncct + ks + k;
     const double pc = pca - Centroids[kg];
@@ -1175,12 +1181,19 @@ inline int EAPOD::local_gate(double pca, int typei, double *P, double *dP, int &
     dP[k] = g * (dfds * inv_rc - 2.0 * pc * h * fcut);
     S += P[k];
     dS += dP[k];
+    if (P[k] > P[kr]) kr = k;
   }
   const double invS = 1.0 / S;
+  double Qr = 0.0, dSr = 0.0;
   for (int k = 0; k < kn; k++) {
     P[k] *= invS;
-    dP[k] = (dP[k] - P[k]*dS) * invS;
+    if (k != kr) {
+      Qr += P[k];
+      dSr += dP[k];
+    }
   }
+  for (int k = 0; k < kn; k++)
+    dP[k] = (k == kr) ? (dP[kr]*Qr - P[kr]*dSr) * invS : (dP[k] - P[k]*dS) * invS;
   return kn;
 }
 
@@ -3520,22 +3533,33 @@ int EAPOD::uq_gate(double *P, double *dP, const double *pca, int typei, int &ks)
   if (localeapod) return local_gate(pca[0], typei, P, dP, ks);
 
   // global EA-POD == peratom_environment_descriptors (unnormalized distances)
+  // the row of the cluster r of largest weight without cancelling terms, as in local_gate()
   ks = 0;
   double S = 0.0;
+  int kr = 0;
   for (int k = 0; k < K; k++) {
     double s = 1e-20;
     for (int n = 0; n < nC; n++) { double d = pca[n] - cent[n + nC*k]; s += d*d; }
     const double D = 1.0 / s;
     P[k] = D;
     S += D;
+    if (D > P[kr]) kr = k;
     for (int n = 0; n < nC; n++) dP[k + K*n] = -2.0 * (pca[n] - cent[n + nC*k]) * D * D;
   }
   const double invS = 1.0 / S;
-  for (int k = 0; k < K; k++) P[k] *= invS;
+  double Qr = 0.0;
+  for (int k = 0; k < K; k++) {
+    P[k] *= invS;
+    if (k != kr) Qr += P[k];
+  }
   for (int n = 0; n < nC; n++) {
-    double dS = 0.0;
-    for (int k = 0; k < K; k++) dS += dP[k + K*n];
-    for (int k = 0; k < K; k++) dP[k + K*n] = (dP[k + K*n] - P[k]*dS) * invS;
+    double *g = &dP[K*n];
+    double dSr = 0.0;
+    for (int k = 0; k < K; k++)
+      if (k != kr) dSr += g[k];
+    const double dS = dSr + g[kr];
+    for (int k = 0; k < K; k++)
+      g[k] = (k == kr) ? (g[kr]*Qr - P[kr]*dSr) * invS : (g[k] - P[k]*dS) * invS;
   }
   return K;
 }
