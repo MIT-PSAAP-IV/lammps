@@ -153,8 +153,8 @@ class EAPOD : protected Pointers {
 
   double *Proj;         // PCA Projection matrix
   double *Centroids;    // centroids of the clusters
-  double *invLeftClusterRcut2;   // Left-hand side squared cutoff redius for each cluster (nClusters)
-  double *invRightClusterRcut2;  // Right-hand side squared cutoff redius for each cluster (nClusters)
+  double *invLeftClusterRcut;    // inverse left-hand side cutoff radius for each cluster (nClusters)
+  double *invRightClusterRcut;   // inverse right-hand side cutoff radius for each cluster (nClusters)
   double *leftClusterEdges;   // Left-hand side edge activation position for each cluster (nClusters)
   double *rightClusterEdges;  // Right-hand side edge activation position for each cluster (nClusters)
   double *clusterKernelPar;   // per cluster: eps^2 in 1/(pc^2 + eps^2), or 1/(2 sigma^2) in exp(-pc^2/(2 sigma^2))
@@ -173,7 +173,7 @@ class EAPOD : protected Pointers {
   double *bsg_invd;          // [nelements] inverse lookup cell width
   int *bsg_ncell;            // [nelements] number of lookup cells
   int *bsg_tab;              // [nelements*bsg_ncellmax] interval at the start of each cell
-  int clusterCutoffType;      // cluster_cutoff_type: 0 = hat (1-(pc/r)^4)^4, 1 = C-infinity
+  int clusterCutoffType;      // cluster_cutoff_type: 0 = hat (1-(pc/r)^4)^6, 1 = C-infinity
 
   // ---- active learning: calibrated QBC + per-expert leverage ----
   int uncertaintyflag;
@@ -286,7 +286,6 @@ class EAPOD : protected Pointers {
 
   static inline void cutoff_exp(double r, double invrmax, double e_v, double &fcut, double &dfcut);
   static inline void cutoff_hat(double r, double invrmax, double &fcut, double &dfcut);
-  static inline void cluster_cutoff_hat(double pc, double inv_rcut2, double &fcut, double &dfcut);
 
   static inline void find_active_clusters(double pca, double* ledges, double* redges,
                                           const int nClusters, const int nMaxActiveClusters,

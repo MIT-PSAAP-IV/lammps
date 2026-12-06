@@ -1542,10 +1542,10 @@ void FitPOD::environment_pipeline(const datastruct &data, int mode)
     memory->create(fastpodptr->Centroids, nClusters * nComponents * nelements, "fitpod:centroids");
 
   if (do_kmeans && localeapod) {
-    if (fastpodptr->invLeftClusterRcut2 == nullptr)
-      memory->create(fastpodptr->invLeftClusterRcut2, nClusters * nComponents * nelements, "fitpod:invLeftClusterRcut2");
-    if (fastpodptr->invRightClusterRcut2 == nullptr)
-      memory->create(fastpodptr->invRightClusterRcut2, nClusters * nComponents * nelements, "fitpod:invRightClusterRcut2");
+    if (fastpodptr->invLeftClusterRcut == nullptr)
+      memory->create(fastpodptr->invLeftClusterRcut, nClusters * nComponents * nelements, "fitpod:invLeftClusterRcut");
+    if (fastpodptr->invRightClusterRcut == nullptr)
+      memory->create(fastpodptr->invRightClusterRcut, nClusters * nComponents * nelements, "fitpod:invRightClusterRcut");
     if (fastpodptr->leftClusterEdges == nullptr)
       memory->create(fastpodptr->leftClusterEdges, nClusters * nComponents * nelements, "fitpod:leftClusterEdges");
     if (fastpodptr->rightClusterEdges == nullptr)

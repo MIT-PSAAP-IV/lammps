@@ -44,7 +44,7 @@ static constexpr int MAXLINE=1024;
 EAPOD::EAPOD(LAMMPS *_lmp, const std::string &pod_file, const std::string &coeff_file) :
     Pointers(_lmp), elemindex(nullptr), rin(nullptr), rcut(nullptr),
     besselparams(nullptr), Phi(nullptr), coeff(nullptr), Proj(nullptr), Centroids(nullptr),
-    invLeftClusterRcut2(nullptr), invRightClusterRcut2(nullptr),
+    invLeftClusterRcut(nullptr), invRightClusterRcut(nullptr),
     leftClusterEdges(nullptr), rightClusterEdges(nullptr), clusterKernelPar(nullptr),
     bsg_x(nullptr), bsg_invh(nullptr), bsg_coef(nullptr), bsg_invd(nullptr), bsg_ncell(nullptr),
     bsg_tab(nullptr),
@@ -134,8 +134,8 @@ EAPOD::~EAPOD()
   memory->destroy(invrdiff);
   memory->destroy(Proj);
   memory->destroy(Centroids);
-  memory->destroy(invLeftClusterRcut2);
-  memory->destroy(invRightClusterRcut2);
+  memory->destroy(invLeftClusterRcut);
+  memory->destroy(invRightClusterRcut);
   memory->destroy(leftClusterEdges);
   memory->destroy(rightClusterEdges);
   memory->destroy(clusterKernelPar);
@@ -739,8 +739,8 @@ void EAPOD::read_model_coeff_file(const std::string &coeff_file)
     }
 
     if (localeapod) {
-      memory->create(invLeftClusterRcut2, ncentall, "pod:invLeftClusterRcut2");
-      memory->create(invRightClusterRcut2, ncentall, "pod:invRightClusterRcut2");
+      memory->create(invLeftClusterRcut, ncentall, "pod:invLeftClusterRcut");
+      memory->create(invRightClusterRcut, ncentall, "pod:invRightClusterRcut");
       memory->create(leftClusterEdges, ncentall, "pod:leftClusterEdges");
       memory->create(rightClusterEdges, ncentall, "pod:rightClusterEdges");
       memory->create(clusterKernelPar, ncentall, "pod:clusterKernelPar");
@@ -1095,40 +1095,34 @@ void EAPOD::build_bspline_gate()
   }
 }
 
-inline void EAPOD::cluster_cutoff_hat(double pc, double inv_rcut2, double &fcut, double &dfcut)
+// cluster cutoffs in s = pc/r_k: f and df/ds, with f = 1 at s = 0 and f = 0 at |s| = 1
+// hat: f = (1 - s^4)^6, same order as before (p = 2, q = 2(p+1))
+static inline void cluster_cutoff_hat(double s, double &f, double &dfds)
 {
-  constexpr int    p  = 2;
-  constexpr int    q  = 2*(p+1);
-  constexpr double PQ = -p * q;
-
-  double y2     = pc * pc * inv_rcut2;
-  double y2pm1  = powint(y2, p - 1);
-  double y2p    = y2pm1 * y2;
-  double omy    = 1.0 - y2p;
-  double omq1   = powint(omy, q - 1);
-
-  fcut  = omq1 * omy;
-  dfcut = PQ * inv_rcut2 * y2pm1 * omq1;
+  const double y = s * s;
+  const double omy = 1.0 - y * y;
+  const double omy2 = omy * omy;
+  const double omy5 = omy2 * omy2 * omy;
+  f = omy5 * omy;
+  dfds = -24.0 * s * y * omy5;
 }
 
-// C-infinity cutoff f = Psi(1 - abs(pc) inv_rc), Psi(t) = 1/(1 + exp(1/t - 1/(1-t)))
-// returns df/dpc
-static inline void cluster_cutoff_smooth(double pc, double inv_rc, double &f, double &dfdpc)
+// C-infinity: f = Psi(1 - |s|), Psi(t) = 1/(1 + exp(1/t - 1/(1-t))), no plateau;
+// df/dt = f (1 - f) (1/t^2 + 1/(1-t)^2).  Past a = 80 the cutoff is below 1e-34 and is set to zero.
+static inline void cluster_cutoff_smooth(double s, double &f, double &dfds)
 {
-  const double t = 1.0 - fabs(pc) * inv_rc;
-  f = (t >= 1.0) ? 1.0 : 0.0;
-  dfdpc = 0.0;
-  if ((t <= 0.0) || (t >= 1.0)) return;
-  const double a = 1.0 / t - 1.0 / (1.0 - t);
-  if (a > 80.0) { // f < 1e-34
-    f = 0.0;
-    return;
-  }
-  const double e = exp(a);
-  const double opi = 1.0 / (1.0 + e);
-  f = opi;
-  const double dfdt = e * opi * opi * (1.0 / (t * t) + 1.0 / ((1.0 - t) * (1.0 - t)));
-  dfdpc = (pc >= 0.0) ? -inv_rc * dfdt : inv_rc * dfdt;
+  const double as = fabs(s);
+  f = (as == 0.0) ? 1.0 : 0.0;
+  dfds = 0.0;
+  if ((as == 0.0) || (as >= 1.0)) return;
+  const double r = 1.0 / (as * (1.0 - as));
+  const double it = as * r;            // 1/t
+  const double is = (1.0 - as) * r;    // 1/(1-t)
+  const double a = it - is;
+  if (a > 80.0) return;
+  f = 1.0 / (1.0 + exp(a));
+  const double dfdt = f * (1.0 - f) * (it * it + is * is);
+  dfds = (s > 0.0) ? -dfdt : dfdt;
 }
 
 // Main Routine to find active clusters.
@@ -1152,38 +1146,35 @@ inline int EAPOD::local_gate(double pca, int typei, double *P, double *dP, int &
   find_active_clusters(pca, &leftClusterEdges[ncct], &rightClusterEdges[ncct], nClusters,
                        nMaxActiveClusters, ks, ke);
   const int kn = ke - ks;
+  // exact for a single active cluster; avoids 0/0 when the Gaussian underflows far outside
+  if (kn == 1) {
+    P[0] = 1.0;
+    dP[0] = 0.0;
+    return 1;
+  }
 
   double S = 0.0, dS = 0.0;
   for (int k = 0; k < kn; k++) {
     const int kg = ncct + ks + k;
     const double pc = pca - Centroids[kg];
-    const double inv_rcut2 = (pc >= 0.0) ? invRightClusterRcut2[kg] : invLeftClusterRcut2[kg];
-    double fcut, dfdpc;
-    if (clusterCutoffType == 1) {
-      cluster_cutoff_smooth(pc, sqrt(inv_rcut2), fcut, dfdpc);
-    } else {
-      cluster_cutoff_hat(pc, inv_rcut2, fcut, dfdpc);    // returns (df/dpc)/(2 pc)
-      dfdpc *= 2.0 * pc;
-    }
+    const double pc2 = pc * pc;
+    const double inv_rc = (pc >= 0.0) ? invRightClusterRcut[kg] : invLeftClusterRcut[kg];
+    double fcut, dfds;
+    if (clusterCutoffType == 1) cluster_cutoff_smooth(pc * inv_rc, fcut, dfds);
+    else cluster_cutoff_hat(pc * inv_rc, fcut, dfds);
     // kernel g and dg/dpc = -2 pc g h, with h = g or 1/(2 sigma^2)
     double g, h;
     if (clusterKernelType == 1) {
       h = clusterKernelPar[kg];
-      g = exp(-pc*pc*h);
+      g = exp(-pc2 * h);
     } else {
-      g = 1.0 / (pc*pc + clusterKernelPar[kg]);
+      g = 1.0 / (pc2 + clusterKernelPar[kg]);
       h = g;
     }
     P[k] = fcut * g;
-    dP[k] = g * (dfdpc - 2.0 * pc * h * fcut);
+    dP[k] = g * (dfds * inv_rc - 2.0 * pc * h * fcut);
     S += P[k];
     dS += dP[k];
-  }
-  // avoid 0/0 for one active cluster
-  if (kn == 1) {
-    P[0] = 1.0;
-    dP[0] = 0.0;
-    return 1;
   }
   const double invS = 1.0 / S;
   for (int k = 0; k < kn; k++) {
@@ -3410,8 +3401,8 @@ void EAPOD::calculateClusterEdges(int nClusters, double nActiveClusters, int nCo
     double *centroids = &Centroids[nComponents*nClusters*elem];
     double *ledges = &leftClusterEdges[nComponents*nClusters*elem];
     double *redges = &rightClusterEdges[nComponents*nClusters*elem];
-    double *invlc2 = &invLeftClusterRcut2[nComponents*nClusters*elem];
-    double *invrc2 = &invRightClusterRcut2[nComponents*nClusters*elem];
+    double *invlc = &invLeftClusterRcut[nComponents*nClusters*elem];
+    double *invrc = &invRightClusterRcut[nComponents*nClusters*elem];
     double *kpar = &clusterKernelPar[nComponents*nClusters*elem];
 
     std::vector<double> dist(nClusters-1);
@@ -3426,7 +3417,7 @@ void EAPOD::calculateClusterEdges(int nClusters, double nActiveClusters, int nCo
       }
       double lrcut = lsum + fac * dist[(k - l - 1) > 0 ? (k - l - 1) : 0];
       ledges[k] = centroids[k] - lrcut;
-      invlc2[k] = 1.0 / (lrcut * lrcut);
+      invlc[k] = 1.0 / lrcut;
     }
     // Calculate right edge positions of clusters
     for (int k = 0; k < nClusters-1; k++) {
@@ -3436,14 +3427,14 @@ void EAPOD::calculateClusterEdges(int nClusters, double nActiveClusters, int nCo
       }
       double rrcut = rsum + fac * dist[(k + l < nClusters-1) ? (k + l) : (nClusters-2)];
       redges[k] = centroids[k] + rrcut;
-      invrc2[k] = 1.0 / (rrcut * rrcut);
+      invrc[k] = 1.0 / rrcut;
     }
 
     double infty = std::numeric_limits<double>::infinity();
     ledges[0] = -infty;
     redges[nClusters-1] = infty;
-    invlc2[0] = 0.0;
-    invrc2[nClusters-1] = 0.0;
+    invlc[0] = 0.0;
+    invrc[nClusters-1] = 0.0;
 
     if (clusterKernelType == 1) {
       // symmetric Gaussian, sigma_k = alpha * sqrt(lr_k rr_k)
@@ -3451,11 +3442,11 @@ void EAPOD::calculateClusterEdges(int nClusters, double nActiveClusters, int nCo
       for (int k = 0; k < nClusters; k++) {
         double r2;
         if (nClusters == 1) r2 = 0.0;
-        else if (k == 0) r2 = 1.0 / invrc2[k];
-        else if (k == nClusters-1) r2 = 1.0 / invlc2[k];
+        else if (k == 0) r2 = 1.0 / (invrc[k] * invrc[k]);
+        else if (k == nClusters-1) r2 = 1.0 / (invlc[k] * invlc[k]);
         else {
-          r2 = 1.0 / sqrt(invlc2[k] * invrc2[k]);
-          const double q = sqrt(invlc2[k] / invrc2[k]);
+          r2 = 1.0 / (invlc[k] * invrc[k]);
+          const double q = invlc[k] / invrc[k];
           rmax = MAX(rmax, MAX(q, 1.0 / q));
         }
         kpar[k] = (r2 > 0.0) ? 0.5 / (clusterAlpha * clusterAlpha * r2) : 0.0;
