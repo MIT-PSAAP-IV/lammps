@@ -153,6 +153,7 @@ class FitPOD : public Command {
                        int NUM_POINTS, int NUM_CLUSTERS, int DIMENSIONS);
   void KmeansClustering(double *points, double *centroids, int *assignments, int *clusterSizes,
                         int NUM_POINTS, int NUM_CLUSTERS, int DIMENSIONS, int MAX_ITER);
+  void uniform_knots(double *points, double *centroids, int NUM_POINTS, int NUM_CLUSTERS);
   void quantile_centroids(double *points, double *centroids, int NUM_POINTS, int NUM_CLUSTERS,
                           int DIMENSIONS);
 

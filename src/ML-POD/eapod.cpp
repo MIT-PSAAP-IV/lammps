@@ -46,6 +46,8 @@ EAPOD::EAPOD(LAMMPS *_lmp, const std::string &pod_file, const std::string &coeff
     rin(nullptr), rcut(nullptr), Proj(nullptr), Centroids(nullptr),
     invLeftClusterRcut2(nullptr), invRightClusterRcut2(nullptr),
     leftClusterEdges(nullptr), rightClusterEdges(nullptr), clusterKernelPar(nullptr),
+    bsg_x(nullptr), bsg_invh(nullptr), bsg_coef(nullptr), bsg_invd(nullptr), bsg_ncell(nullptr),
+    bsg_tab(nullptr),
     bd(nullptr), bdd(nullptr), pd(nullptr), pdd(nullptr),
     pn3(nullptr), pq3_m(nullptr), pq3_d(nullptr), pc3(nullptr), ps3(nullptr),
     pa4(nullptr), pb4(nullptr), pc4(nullptr),
@@ -69,6 +71,9 @@ EAPOD::EAPOD(LAMMPS *_lmp, const std::string &pod_file, const std::string &coeff
   clusterAlpha = 0.5 / sqrt(2.0 * log(2.0));    // G(r/2) = 1/2
   clusterKernelType = 0;
   clusterCutoffType = 0;
+  gateType = 0;
+  bsgKnots = 0;
+  bsg_ncellmax = 0;
   besseldegree = 4;
   inversedegree = 8;
   nbesselpars = 3;
@@ -134,6 +139,12 @@ EAPOD::~EAPOD()
   memory->destroy(leftClusterEdges);
   memory->destroy(rightClusterEdges);
   memory->destroy(clusterKernelPar);
+  memory->destroy(bsg_x);
+  memory->destroy(bsg_invh);
+  memory->destroy(bsg_coef);
+  memory->destroy(bsg_invd);
+  memory->destroy(bsg_ncell);
+  memory->destroy(bsg_tab);
   memory->destroy(bd);
   memory->destroy(bdd);
   memory->destroy(pd);
@@ -266,6 +277,13 @@ void EAPOD::read_pod_file(const std::string &pod_file)
         nActiveClusters = utils::numeric(FLERR,words[1],false,lmp);
       if (keywd == "cluster_kernel_softening")
         clusterBeta = utils::numeric(FLERR,words[1],false,lmp);
+      if (keywd == "environment_gate_type")
+        gateType = utils::inumeric(FLERR,words[1],false,lmp);
+      if (keywd == "bspline_gate_knots") {
+        if (words[1] == "centroids") bsgKnots = 0;
+        else if (words[1] == "uniform") bsgKnots = 1;
+        else error->all(FLERR,"Unknown bspline_gate_knots {} in POD file", words[1]);
+      }
       if (keywd == "cluster_kernel_type")
         clusterKernelType = utils::inumeric(FLERR,words[1],false,lmp);
       if (keywd == "cluster_kernel_width")
@@ -377,6 +395,16 @@ void EAPOD::read_pod_file(const std::string &pod_file)
   if ( (localeapod) && (nComponents != 1))
     error->all(FLERR,"local EA-POD with multiple PCA components is not supported yet. Please use one principal component.");
   nMaxActiveClusters = std::ceil(nActiveClusters);
+  if ((gateType != 0) && (gateType != 1))
+    error->all(FLERR,"environment_gate_type must be 0 (cutoff gate) or 1 (cubic B-spline)");
+  if (gateType == 1) {
+    if (nClusters < 2) error->all(FLERR,"the cubic B-spline gate requires at least 2 clusters");
+    if (nComponents != 1)
+      error->all(FLERR,"the cubic B-spline gate requires one principal component");
+    localeapod = 1;
+    nActiveClusters = 4.0;    // sets the cluster edges, not used
+    nMaxActiveClusters = MIN(4, nClusters);
+  }
   if (clusterBeta < 0.0) error->all(FLERR,"cluster_kernel_softening must be non-negative");
   if ((clusterCutoffType != 0) && (clusterCutoffType != 1))
     error->all(FLERR,"cluster_cutoff_type must be 0 (hat) or 1 (smooth)");
@@ -493,7 +521,10 @@ void EAPOD::read_pod_file(const std::string &pod_file)
     utils::logmesg(lmp, "committee size: {}\n", ncommittee);
     utils::logmesg(lmp, "number of environment clusters: {}\n", nClusters);
     utils::logmesg(lmp, "enable local ea-pod: {}\n", (int)localeapod);
-    if (localeapod) {
+    if (gateType == 1) {
+      utils::logmesg(lmp, "environment gate: cubic B-spline, knots at the {}\n",
+                     bsgKnots ? "uniform grid" : "cluster centroids");
+    } else if (localeapod) {
       utils::logmesg(lmp, "cluster kernel type: {}\n",
                      clusterKernelType ? "Gaussian" : "inverse square");
       if (clusterKernelType == 1) utils::logmesg(lmp, "cluster kernel width: {}\n", clusterAlpha);
@@ -901,6 +932,156 @@ double EAPOD::peratombase_coefficients(double *cb, double *bd, int *ti)
   return ei;
 }
 
+// cubic B-spline gate on the knots x_j = centroids:
+// P_k = N_k for interior experts, with ghost bases for boundaries:
+// P_0 = 1 for pca < x_{-1} and P_{K-1} = 1 for pca >= x_K
+// C-2 continuous, partition of unity, P >= 0
+inline int EAPOD::bspline_gate(double pca, int typei, double *P, double *dP, int &ks) const
+{
+  const int K = nClusters;
+  const double *x = &bsg_x[(K + 2)*typei];
+  if (pca < x[0]) {
+    ks = 0;
+    P[0] = 1.0;
+    dP[0] = 0.0;
+    return 1;
+  }
+  if (pca >= x[K + 1]) {
+    ks = K - 1;
+    P[0] = 1.0;
+    dP[0] = 0.0;
+    return 1;
+  }
+
+  // interval ii = i+1 with x_i <= pca < x_{i+1}: table lookup, then step over the knots in the cell
+  const int ncell = bsg_ncell[typei];
+  int c = static_cast<int>((pca - x[0]) * bsg_invd[typei]);
+  c = MIN(MAX(c, 0), ncell - 1);
+  int ii = bsg_tab[bsg_ncellmax*typei + c];
+  while ((ii < K) && (pca >= x[ii + 1])) ii++;
+
+  const int i = ii - 1;
+  const double invh = bsg_invh[(K + 1)*typei + ii];
+  const double u = (pca - x[ii]) * invh;
+  const double *a = &bsg_coef[16*((K + 1)*typei + ii)];
+
+  ks = MAX(i - 1, 0);
+  const int kn = MIN(i + 2, K - 1) - ks + 1;
+  for (int k = 0; k < kn; k++) P[k] = dP[k] = 0.0;
+  for (int b = 0; b < 4; b++) {
+    const double *ab = &a[4*b];
+    const int k = MIN(MAX(i - 1 + b, 0), K - 1) - ks;
+    P[k] += ab[0] + u*(ab[1] + u*(ab[2] + u*ab[3]));
+    dP[k] += (ab[1] + u*(2.0*ab[2] + 3.0*u*ab[3])) * invh;
+  }
+  return kn;
+}
+
+// knots x_{-4}..x_{K+3}: centroids + four ghost knots per side
+// for each interval [x_i, x_{i+1}], i = -1..K-1,
+// cubic spline has four nonzero bases N_{i-1}..N_{i+2}, in u = (pca - x_i)/h_i
+// lookup table for 1-D latent axis + ghost cells
+void EAPOD::build_bspline_gate()
+{
+  const int K = nClusters;
+  const int nint = K + 1;
+  constexpr int NCELLCAP = 4096;
+
+  std::vector<double> t(K + 8);
+  std::vector<int> ncell(nelements);
+  std::vector<double> span(nelements), dmin(nelements);
+  for (int e = 0; e < nelements; e++) {
+    const double *c = &Centroids[K*e];
+    span[e] = c[K - 1] - c[0];
+    double d = span[e];
+    for (int k = 0; k < K - 1; k++) d = MIN(d, c[k + 1] - c[k]);
+    if ((span[e] <= 0.0) || (d <= 1e-12 * span[e]))
+      error->all(FLERR, "B-spline gate: cluster centroids of element {} coincide", e + 1);
+    dmin[e] = d;
+  }
+
+  bsg_ncellmax = 1;
+  for (int e = 0; e < nelements; e++) {
+    const double *c = &Centroids[K*e];
+    const double w = span[e] + (c[1] - c[0]) + (c[K - 1] - c[K - 2]);
+    ncell[e] = MIN(MAX(static_cast<int>(std::ceil(w / dmin[e])), 1), NCELLCAP);
+    bsg_ncellmax = MAX(bsg_ncellmax, ncell[e]);
+  }
+
+  memory->destroy(bsg_x);
+  memory->destroy(bsg_invh);
+  memory->destroy(bsg_coef);
+  memory->destroy(bsg_invd);
+  memory->destroy(bsg_ncell);
+  memory->destroy(bsg_tab);
+  memory->create(bsg_x, (K + 2)*nelements, "pod:bsg_x");
+  memory->create(bsg_invh, nint*nelements, "pod:bsg_invh");
+  memory->create(bsg_coef, 16*nint*nelements, "pod:bsg_coef");
+  memory->create(bsg_invd, nelements, "pod:bsg_invd");
+  memory->create(bsg_ncell, nelements, "pod:bsg_ncell");
+  memory->create(bsg_tab, bsg_ncellmax*nelements, "pod:bsg_tab");
+
+  for (int e = 0; e < nelements; e++) {
+    const double *c = &Centroids[K*e];
+    const double d0 = c[1] - c[0], d1 = c[K - 1] - c[K - 2];
+    for (int q = 0; q < 4; q++) {
+      t[q] = c[0] - (4 - q) * d0;              // x_{-4} ... x_{-1}
+      t[K + 4 + q] = c[K - 1] + (q + 1) * d1;  // x_K ... x_{K+3}
+    }
+    for (int k = 0; k < K; k++) t[k + 4] = c[k];
+
+    double *x = &bsg_x[(K + 2)*e];
+    for (int q = 0; q < K + 2; q++) x[q] = t[q + 3];  // x_{-1} ... x_K
+
+    for (int ii = 0; ii < nint; ii++) {
+      const int span_t = ii + 3;    // t[span_t] = x_i
+      const double h = t[span_t + 1] - t[span_t];
+      bsg_invh[nint*e + ii] = 1.0 / h;
+
+      // values of the 4 bases at u = 0, 1/3, 2/3, 1 (Cox-de Boor),
+      // Newton forward differences give the coefficients in u
+      double v[4][4];
+      for (int s = 0; s < 4; s++) {
+        const double xs = t[span_t] + h * s / 3.0;
+        double N[4] = {1.0, 0.0, 0.0, 0.0}, left[4], right[4];
+        for (int j = 1; j <= 3; j++) {
+          left[j] = xs - t[span_t + 1 - j];
+          right[j] = t[span_t + j] - xs;
+          double saved = 0.0;
+          for (int r = 0; r < j; r++) {
+            const double tmp = N[r] / (right[r + 1] + left[j - r]);
+            N[r] = saved + right[r + 1] * tmp;
+            saved = left[j - r] * tmp;
+          }
+          N[j] = saved;
+        }
+        for (int b = 0; b < 4; b++) v[b][s] = N[b];
+      }
+      double *a = &bsg_coef[16*(nint*e + ii)];
+      for (int b = 0; b < 4; b++) {
+        const double d1f = v[b][1] - v[b][0];
+        const double d2f = v[b][2] - 2.0*v[b][1] + v[b][0];
+        const double d3f = v[b][3] - 3.0*v[b][2] + 3.0*v[b][1] - v[b][0];
+        a[4*b + 0] = v[b][0];
+        a[4*b + 1] = 3.0 * (d1f - 0.5*d2f + d3f/3.0);
+        a[4*b + 2] = 9.0 * (0.5*d2f - 0.5*d3f);
+        a[4*b + 3] = 27.0 * (d3f/6.0);
+      }
+    }
+
+    const double w = x[K + 1] - x[0];
+    bsg_ncell[e] = ncell[e];
+    bsg_invd[e] = ncell[e] / w;
+    int ii = 0;
+    for (int q = 0; q < ncell[e]; q++) {
+      const double xq = x[0] + q * w / ncell[e];
+      while ((ii < K) && (x[ii + 1] <= xq)) ii++;
+      bsg_tab[bsg_ncellmax*e + q] = ii;
+    }
+    for (int q = ncell[e]; q < bsg_ncellmax; q++) bsg_tab[bsg_ncellmax*e + q] = K;
+  }
+}
+
 inline void EAPOD::cluster_cutoff_hat(double pc, double inv_rcut2, double &fcut, double &dfcut)
 {
   constexpr int    p  = 2;
@@ -917,16 +1098,24 @@ inline void EAPOD::cluster_cutoff_hat(double pc, double inv_rcut2, double &fcut,
   dfcut = PQ * inv_rcut2 * y2pm1 * omq1;
 }
 
-inline void EAPOD::cluster_cutoff_poly_sq(double pc, double inv_rcut2, double &fcut, double &dfcut)
+// C-infinity cutoff f = Psi(1 - abs(pc) inv_rc), Psi(t) = 1/(1 + exp(1/t - 1/(1-t)))
+// returns df/dpc
+static inline void cluster_cutoff_smooth(double pc, double inv_rc, double &f, double &dfdpc)
 {
-  double u = pc * pc * inv_rcut2;
-
-  double u2 = u * u;
-  double omu = 1.0 - u;
-
-  // fcut(u) = 1 - 10 * u3 + 15 * u4 - 6 * u5;
-  fcut = 1.0 - u2 * u * (10.0 - u * (15.0 - 6.0 * u));
-  dfcut = -30.0 * u2 * omu * omu * inv_rcut2;
+  const double t = 1.0 - fabs(pc) * inv_rc;
+  f = (t >= 1.0) ? 1.0 : 0.0;
+  dfdpc = 0.0;
+  if ((t <= 0.0) || (t >= 1.0)) return;
+  const double a = 1.0 / t - 1.0 / (1.0 - t);
+  if (a > 80.0) { // f < 1e-34
+    f = 0.0;
+    return;
+  }
+  const double e = exp(a);
+  const double opi = 1.0 / (1.0 + e);
+  f = opi;
+  const double dfdt = e * opi * opi * (1.0 / (t * t) + 1.0 / ((1.0 - t) * (1.0 - t)));
+  dfdpc = (pc >= 0.0) ? -inv_rc * dfdt : inv_rc * dfdt;
 }
 
 // Main Routine to find active clusters.
@@ -941,29 +1130,10 @@ inline void EAPOD::find_active_clusters(double pca, double* ledges, double* redg
   ke = static_cast<int>(std::upper_bound(ledges + ks + 1, ledges + kend, pca) - ledges);
 }
 
-// C-infinity cutoff f = Psi(1 - |pc| inv_rc), Psi(t) = 1/(1 + exp(1/t - 1/(1-t))), no plateau;
-// returns df/dpc.  Past a = 80 the cutoff is below 1e-34 and is set to zero.
-static inline void cluster_cutoff_smooth(double pc, double inv_rc, double &f, double &dfdpc)
-{
-  const double t = 1.0 - fabs(pc) * inv_rc;
-  f = (t >= 1.0) ? 1.0 : 0.0;
-  dfdpc = 0.0;
-  if ((t <= 0.0) || (t >= 1.0)) return;
-  const double a = 1.0 / t - 1.0 / (1.0 - t);
-  if (a > 80.0) {
-    f = 0.0;
-    return;
-  }
-  const double e = exp(a);
-  const double opi = 1.0 / (1.0 + e);
-  f = opi;
-  const double dfdt = e * opi * opi * (1.0 / (t * t) + 1.0 / ((1.0 - t) * (1.0 - t)));
-  dfdpc = (pc >= 0.0) ? -inv_rc * dfdt : inv_rc * dfdt;
-}
-
 // gate for the 1-D latent space
 inline int EAPOD::local_gate(double pca, int typei, double *P, double *dP, int &ks) const
 {
+  if (gateType == 1) return bspline_gate(pca, typei, P, dP, ks);
   const int ncct = nClusters*typei;
   int ke;
   find_active_clusters(pca, &leftClusterEdges[ncct], &rightClusterEdges[ncct], nClusters,
@@ -996,7 +1166,7 @@ inline int EAPOD::local_gate(double pca, int typei, double *P, double *dP, int &
     S += P[k];
     dS += dP[k];
   }
-  // exact for a single active cluster; avoids 0/0 when the Gaussian underflows far outside
+  // avoid 0/0 for one active cluster
   if (kn == 1) {
     P[0] = 1.0;
     dP[0] = 0.0;
@@ -1024,7 +1194,9 @@ double EAPOD::peratom_local_environment_descriptors(double *cb, double *bd, doub
   int ks;
   const int kn = local_gate(pca, typei, P, dP, ks);
 
-  // E = c0 + sum_k P_k e_k with e_k = c_k B, so dE/dB = U Proj + sum_k P_k c_k
+  // E = c0 + sum_k P_k e_k
+  // e_k = c_k B
+  // dE/dB = U Proj + sum_k P_k c_k
   const double *ceffs = &coeff[1 + ks*Mdesc + nc];
   double ei = coeff[nc];
   double U = 0.0;
@@ -2087,24 +2259,6 @@ inline void EAPOD::cutoff_exp(double r, double invrmax, double e_v,
   dfcut = fcut * 3.0 * invrmax * y2 * y3 / (y4 * y5);
 }
 
-inline void EAPOD::cutoff_poly_sq(double r, double invrmax,
-                                  double &fcut, double &dfcut)
-{
-  double y = r * invrmax;
-  if (y >= 1.0) { fcut = 0.0; dfcut = 0.0; return; }
-  double dudy = 2.0 * y;
-
-  double u   = y * y;
-  double u2  = u * u;
-  double u3  = u2 * u;
-  double u4  = u2 * u2;
-  double u5  = u4 * u;
-  double omu = 1.0 - u;
-
-  fcut  = 1.0 - 10.0 * u3 + 15.0 * u4 - 6.0 * u5;
-  dfcut = -30.0 * invrmax * dudy * u2 * omu * omu;
-}
-
 inline void EAPOD::cutoff_hat(double r, double invrmax,
                                   double &fcut, double &dfcut)
 {
@@ -2161,7 +2315,6 @@ void EAPOD::radialbasis(double *rbf, double *drbf, double *rij, double **rin, do
     // cutoff choice
     double fcut, dfcut;
     cutoff_exp(r, invrmax, e_v, fcut, dfcut);
-    //cutoff_poly_sq(r, invrmax, fcut, dfcut);
     //cutoff_hat(r, invrmax, fcut, dfcut);
 
     // shared Bessel atom-constants
@@ -2861,7 +3014,6 @@ void EAPOD::snapshots(double *rbf, double *xij, double rinij, double rdiffij, in
     // cutoff choice
     double fcut, dfcut;
     cutoff_exp(r, invrmax, e_v, fcut, dfcut);
-    //cutoff_poly_sq(r, invrmax, fcut, dfcut);
     //cutoff_hat(r, invrmax, fcut, dfcut);
 
     double bf1 = bfac * fcut * invr;
@@ -3270,8 +3422,7 @@ void EAPOD::calculateClusterEdges(int nClusters, double nActiveClusters, int nCo
     invrc2[nClusters-1] = 0.0;
 
     if (clusterKernelType == 1) {
-      // symmetric Gaussian, sigma_k = alpha * sqrt(r_k^- r_k^+); the end clusters use their
-      // inner cutoff only (r^2 = 1/invrc2)
+      // symmetric Gaussian, sigma_k = alpha * sqrt(lr_k rr_k)
       double rmax = 1.0;
       for (int k = 0; k < nClusters; k++) {
         double r2;
@@ -3286,25 +3437,23 @@ void EAPOD::calculateClusterEdges(int nClusters, double nActiveClusters, int nCo
         kpar[k] = (r2 > 0.0) ? 0.5 / (clusterAlpha * clusterAlpha * r2) : 0.0;
       }
       if (comm->me == 0)
-        utils::logmesg(lmp, "element {}: Gaussian cluster kernel, max r+/r- = {:.4g}\n", elem + 1,
-                       rmax);
+        utils::logmesg(lmp, "element {}: Gaussian cluster kernel, max r+/r- = {:.4g}\n", elem + 1, rmax);
     } else {
-      // softening length beta*h_k with h_k the mean of the adjacent gaps (one gap at the ends);
-      // beta = 0 keeps the interpolating kernel
+      // softening length beta*h_k
       for (int k = 0; k < nClusters; k++) {
         double h = 0.0;
-        if (nClusters > 1) {
-          if (k == 0) h = dist[0];
-          else if (k == nClusters-1) h = dist[nClusters-2];
-          else h = 0.5 * (dist[k-1] + dist[k]);
-        }
-        kpar[k] = MAX(clusterBeta * clusterBeta * h * h, 1e-20);
+        if (k == 0) h = dist[0];
+        else if (k == nClusters-1) h = dist[nClusters-2];
+        else h = 0.5 * (dist[k-1] + dist[k]);
+        double epsk = clusterBeta * h;
+        kpar[k] = MAX(epsk * epsk, 1e-20);
       }
     }
   }
+  if (gateType == 1) build_bspline_gate();
 }
 
-// single source of truth for the UQ scratch layout; o[8] = total size
+// UQ scratch layout
 void EAPOD::uq_offsets(int *o, int Nj) const
 {
   const int KW = localeapod ? nMaxActiveClusters : nClusters;   // max gate support
@@ -3345,8 +3494,8 @@ void EAPOD::uq_pca(double *pca, const double *bd, int typei) const
   }
 }
 
-// gate weights identical to the MD path; P[k], dP[k + kn*n] = dP_k/dpca_n
-// for clusters ks..ks+kn-1; returns kn
+// gate weights: P[k], dP[k + kn*n] = dP_k/dpca_n
+// for clusters ks..ks+kn-1
 int EAPOD::uq_gate(double *P, double *dP, const double *pca, int typei, int &ks)
 {
   const int K = nClusters, nC = nComponents;

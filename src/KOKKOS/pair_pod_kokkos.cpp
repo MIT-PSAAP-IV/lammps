@@ -479,15 +479,12 @@ void PairPODKokkos<DeviceType>::copy_from_pod_class(EAPOD *podptr)
   nMaxActiveClusters = podptr->nMaxActiveClusters; // max number of active clusters
   clusterCutoffType = podptr->clusterCutoffType;
   clusterKernelType = podptr->clusterKernelType;
+  gateType = podptr->gateType;
   use_hermite   = podptr->use_hermite;
   nhermite_bins = podptr->nhermite_bins;
   use_bspline   = podptr->use_bspline;
   bs_ileft = podptr->bs_ileft;
   bs_nb = podptr->bs_nb;
-  //hat_p = podptr->hat_p;    // order of hat basis function
-  //hat_q = podptr->hat_q;    // order of hat function
-  //hat_q1 = podptr->hat_q1;    // order-1 of hat function
-  //hat_pq = podptr->hat_pq;
 
   // compile-time kernel limits
   if (nrbf3 < 1 || nrbf3 > POD_MAX_NRBF)
@@ -617,6 +614,29 @@ void PairPODKokkos<DeviceType>::copy_from_pod_class(EAPOD *podptr)
       auto h_clusterKernelPar = Kokkos::create_mirror_view(clusterKernelPar);
       for (int i=0; i<ncce; i++) h_clusterKernelPar[i] = podptr->clusterKernelPar[i];
       Kokkos::deep_copy(clusterKernelPar, h_clusterKernelPar);
+
+      if (gateType == 1) {
+        auto copy_d = [](t_pod_1d &v, const char *name, const double *src, int n) {
+          MemKK::realloc_kokkos(v, name, n);
+          auto h = Kokkos::create_mirror_view(v);
+          for (int q = 0; q < n; q++) h[q] = src[q];
+          Kokkos::deep_copy(v, h);
+        };
+        auto copy_i = [](t_pod_1i &v, const char *name, const int *src, int n) {
+          MemKK::realloc_kokkos(v, name, n);
+          auto h = Kokkos::create_mirror_view(v);
+          for (int q = 0; q < n; q++) h[q] = src[q];
+          Kokkos::deep_copy(v, h);
+        };
+        bsgate.K = nClusters;
+        bsgate.ncellmax = podptr->bsg_ncellmax;
+        copy_d(bsgate.x, "pair_pod:bsg_x", podptr->bsg_x, (nClusters + 2) * nelements);
+        copy_d(bsgate.invh, "pair_pod:bsg_invh", podptr->bsg_invh, (nClusters + 1) * nelements);
+        copy_d(bsgate.coef, "pair_pod:bsg_coef", podptr->bsg_coef, 16 * (nClusters + 1) * nelements);
+        copy_d(bsgate.invd, "pair_pod:bsg_invd", podptr->bsg_invd, nelements);
+        copy_i(bsgate.ncell, "pair_pod:bsg_ncell", podptr->bsg_ncell, nelements);
+        copy_i(bsgate.tab, "pair_pod:bsg_tab", podptr->bsg_tab, podptr->bsg_ncellmax * nelements);
+      }
     }
   }
 
@@ -1906,22 +1926,6 @@ void PairPODKokkos<DeviceType>::blockatom_base_coefficients(t_pod_1d ei, t_pod_1
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
-KOKKOS_INLINE_FUNCTION
-void PairPODKokkos<DeviceType>::cluster_cutoff_poly_sq(const KK_FLOAT pc2, const KK_FLOAT inv_cut2, KK_FLOAT &fcut, KK_FLOAT &dfcut)
-{
-  const KK_FLOAT u   = pc2 * inv_cut2;
-  const KK_FLOAT u2  = u * u;
-  const KK_FLOAT omu = 1.0 - u;
-
-  fcut  = 1.0 - u2 * u * (10.0 - u * (15.0 - 6.0 * u));
-
-  // dfcut := (1/(2pc)) * d(fcut)/dpc
-  dfcut = -30.0 * u2 * omu * omu * inv_cut2;
-}
-
-/* ---------------------------------------------------------------------- */
-
-template<class DeviceType>
 template<int NAC>
 void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors_impl(
     t_pod_1d ei, t_pod_1d cb, t_pod_1d B, int Ni)
@@ -1942,6 +1946,8 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors_impl(
   auto kpar     = clusterKernelPar;
   const int ctype = clusterCutoffType;
   const int ktype = clusterKernelType;
+  const int gtype = gateType;
+  auto bsg = bsgate;
 
   Kokkos::parallel_for("MoE_local_env_descriptors",
     Kokkos::RangePolicy<DeviceType>(0, Ni), KOKKOS_LAMBDA(const int i) {
@@ -1958,10 +1964,13 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors_impl(
       // 2) gate
       KK_FLOAT P[NAC], dP[NAC];
       int kl;
-      const int kni = pod_local_gate(pcai, ncct, nCls, NAC, ledges, redges, cent, invlcut2,
-                                     invrcut2, kpar, ctype, ktype, P, dP, kl);
+      const int kni = (gtype == 1)
+          ? bsg(pcai, typei, P, dP, kl)
+          : pod_local_gate(pcai, ncct, nCls, NAC, ledges, redges, cent, invlcut2, invrcut2, kpar,
+                           ctype, ktype, P, dP, kl);
 
-      // 3) E = c0 + sum_k P_k e_k with e_k = c_k . B, U = dE/dpca = sum_k dP_k e_k
+      // 3) E = c0 + sum_k P_k e_k,
+      // e_k = c_k B, U = dE/dpca = sum_k dP_k e_k
       const int knc = 1 + nc + kl*nDes;
       KK_ACC_FLOAT E[NAC];
       for (int k = 0; k < NAC; ++k) E[k] = 0;

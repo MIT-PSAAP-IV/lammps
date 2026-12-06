@@ -162,6 +162,18 @@ class EAPOD : protected Pointers {
   double clusterBeta;         // cluster_kernel_softening: eps_k = beta*h_k
   double clusterAlpha;        // cluster_kernel_width: sigma_k = alpha*sqrt(r_k^- r_k^+)
   int clusterKernelType;      // cluster_kernel_type: 0 = 1/(pc^2 + eps^2), 1 = Gaussian
+
+  // cubic B-spline gate (environment_gate_type 1): basis N_j on knots x_{j-2..j+2} with the
+  // centroids as knots, four ghost knots per side, out-of-range bases folded into the end experts
+  int gateType;              // environment_gate_type: 0 = cutoff x kernel, 1 = cubic B-spline
+  int bsgKnots;              // bspline_gate_knots: 0 = centroids, 1 = uniform (fit only)
+  int bsg_ncellmax;          // lookup cells per element
+  double *bsg_x;             // [nelements*(nClusters+2)] interval starts x_{-1}..x_K
+  double *bsg_invh;          // [nelements*(nClusters+1)] inverse interval widths
+  double *bsg_coef;          // [nelements*(nClusters+1)*16] cubic coefficients of the 4 bases per interval
+  double *bsg_invd;          // [nelements] inverse lookup cell width
+  int *bsg_ncell;            // [nelements] number of lookup cells
+  int *bsg_tab;              // [nelements*bsg_ncellmax] interval at the start of each cell
   int clusterCutoffType;      // cluster_cutoff_type: 0 = hat (1-(pc/r)^4)^4, 1 = C-infinity
 
   // ---- active learning: calibrated QBC + per-expert leverage ----
@@ -181,6 +193,8 @@ class EAPOD : protected Pointers {
   void uq_pca(double *pca, const double *bd, int typei) const;
   int uq_gate(double *P, double *dP, const double *pca, int typei, int &ks);
   int local_gate(double pca, int typei, double *P, double *dP, int &ks) const;
+  int bspline_gate(double pca, int typei, double *P, double *dP, int &ks) const;
+  void build_bspline_gate();
   int uq_window(int *win, const double *pca, int typei) const;
   void uq_committee(double &sE2, double &sF2, double *bd, double *bdd, int N,
                     const int *win, int typei, double *dc, double *F);
@@ -271,10 +285,8 @@ class EAPOD : protected Pointers {
   void init_active_angular_ranges();
 
   static inline void cutoff_exp(double r, double invrmax, double e_v, double &fcut, double &dfcut);
-  static inline void cutoff_poly_sq(double r, double invrmax, double &fcut, double &dfcut);
   static inline void cutoff_hat(double r, double invrmax, double &fcut, double &dfcut);
   static inline void cluster_cutoff_hat(double pc, double inv_rcut2, double &fcut, double &dfcut);
-  static inline void cluster_cutoff_poly_sq(double pc, double inv_rcut2, double &fcut, double &dfcut);
 
   static inline void find_active_clusters(double pca, double* ledges, double* redges,
                                           const int nClusters, const int nMaxActiveClusters,

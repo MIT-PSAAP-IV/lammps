@@ -78,12 +78,13 @@ KOKKOS_INLINE_FUNCTION int pod_local_gate(const PcaT pca, const int ncct, const 
           dfdpc = (pc >= 0.0) ? -inv_rc * dfdt : inv_rc * dfdt;
         }
       }
-    } else {             // (1 - (pc/r)^4)^4
+    } else {  // (1 - (pc/r)^4)^6, same as EAPOD::cluster_cutoff_hat with p = 2, q=2(p+1)=6
       const Real y2 = pc2 * inv_cut2;
       const Real omy = 1.0 - y2 * y2;
       const Real omy2 = omy * omy;
-      fcut = omy2 * omy2;
-      dfdpc = -16.0 * pc * inv_cut2 * y2 * omy2 * omy;
+      const Real omy5 = omy2 * omy2 * omy;
+      fcut = omy5 * omy;
+      dfdpc = -24.0 * pc * inv_cut2 * y2 * omy5;
     }
     Real g, h;    // kernel g and dg/dpc = -2 pc g h
     if (ktype == 1) {
@@ -110,6 +111,48 @@ KOKKOS_INLINE_FUNCTION int pod_local_gate(const PcaT pca, const int ncct, const 
   }
   return kn;
 }
+
+// cubic B-spline gate, same as EAPOD::bspline_gate; the tables are built by
+// EAPOD::build_bspline_gate.  Returns kn <= 4.
+template <class View, class IView> struct PodBsplineGate {
+  View x, invh, coef, invd;
+  IView ncell, tab;
+  int K, ncellmax;
+
+  template <typename Real, typename PcaT>
+  KOKKOS_INLINE_FUNCTION int operator()(const PcaT pca, const int typei, Real *P, Real *dP,
+                                        int &ks) const
+  {
+    const int xo = (K + 2) * typei;
+    if ((pca < x(xo)) || (pca >= x(xo + K + 1))) {
+      ks = (pca < x(xo)) ? 0 : K - 1;
+      P[0] = 1.0;
+      dP[0] = 0.0;
+      return 1;
+    }
+    const int nc = ncell(typei);
+    int c = static_cast<int>((pca - x(xo)) * invd(typei));
+    c = (c < 0) ? 0 : ((c > nc - 1) ? nc - 1 : c);
+    int ii = tab(ncellmax * typei + c);
+    while ((ii < K) && (pca >= x(xo + ii + 1))) ii++;
+
+    const int i = ii - 1;
+    const int io = (K + 1) * typei + ii;
+    const Real ih = invh(io);
+    const Real u = (pca - x(xo + ii)) * ih;
+    ks = (i - 1 > 0) ? i - 1 : 0;
+    const int kn = ((i + 2 < K - 1) ? i + 2 : K - 1) - ks + 1;
+    for (int k = 0; k < kn; k++) P[k] = dP[k] = 0.0;
+    for (int b = 0; b < 4; b++) {
+      const int a = 16 * io + 4 * b;
+      int k = i - 1 + b;
+      k = ((k < 0) ? 0 : ((k > K - 1) ? K - 1 : k)) - ks;
+      P[k] += coef(a) + u * (coef(a + 1) + u * (coef(a + 2) + u * coef(a + 3)));
+      dP[k] += (coef(a + 1) + u * (2.0 * coef(a + 2) + 3.0 * u * coef(a + 3))) * ih;
+    }
+    return kn;
+  }
+};
 
 template<class DeviceType>
 class PairPODKokkos : public PairPOD {
@@ -204,11 +247,6 @@ class PairPODKokkos : public PairPOD {
   bool localeapod;
   KK_FLOAT nActiveClusters; // average number of active clusters
   int nMaxActiveClusters; // maximum (possible) number of active clusters
-  
-  int hat_p;   // order of hat basis function
-  int hat_q;   // order of hat function
-  int hat_q1;   // order of hat function
-  int hat_pq;    // hat_p * hat_q
 
   bool use_hermite;
   int nhermite_bins;
@@ -259,6 +297,8 @@ class PairPODKokkos : public PairPOD {
   t_pod_1d clusterKernelPar;   // eps^2 or 1/(2 sigma^2) for each cluster (nClusters x nelements)
   int clusterCutoffType;       // 0 = hat, 1 = C-infinity
   int clusterKernelType;       // 0 = 1/(pc^2 + eps^2), 1 = Gaussian
+  int gateType;                // 0 = cutoff x kernel, 1 = cubic B-spline
+  PodBsplineGate<t_pod_1d, t_pod_1i> bsgate;
 
   t_pod_1d bd;   // base descriptors ni x Mdesc
   t_pod_1d cb;   // force coefficients for base descriptors ni x Mdesc
@@ -287,10 +327,6 @@ class PairPODKokkos : public PairPOD {
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   static void cutoff_exp(const KK_FLOAT, const KK_FLOAT, const KK_FLOAT, KK_FLOAT &, KK_FLOAT &);
-
-// NOLINTNEXTLINE
-  KOKKOS_INLINE_FUNCTION
-  static void cluster_cutoff_poly_sq(const KK_FLOAT, const KK_FLOAT, KK_FLOAT &, KK_FLOAT &);
 
   KOKKOS_INLINE_FUNCTION
   static void bspline4(const KK_FLOAT t, const KK_FLOAT dscale,

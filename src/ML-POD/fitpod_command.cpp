@@ -1654,6 +1654,11 @@ void FitPOD::environment_pipeline(const datastruct &data, int mode)
       DGEMM(&chn, &chn, &nComponents, &nAtoms, &Mdesc, &alpha, Proj, &nComponents, descmatrix, &Mdesc,
             &beta, pca, &nComponents);
 
+      if ((fastpodptr->gateType == 1) && (fastpodptr->bsgKnots == 1)) {
+        uniform_knots(pca, centroids, nAtoms, nClusters);
+        continue;
+      }
+
       if (kmeans_init == 1) {
         quantile_centroids(pca, centroids, nAtoms, nClusters, nComponents);
       } else {
@@ -1734,8 +1739,10 @@ void FitPOD::training_cluster_support(const datastruct &data)
   const int nClusters = fastpodptr->nClusters;
   const int nelements = fastpodptr->nelements;
   const int nconfig = (int) data.num_atom.size();
-  const int minconf = cluster_min_configs;
-  const double fspace = data.fitting_weights[21];
+  // uniform B-spline knots are fixed: no merge/split and no spacing floor
+  const bool fixed = (fastpodptr->gateType == 1) && (fastpodptr->bsgKnots == 1);
+  const int minconf = fixed ? 0 : cluster_min_configs;
+  const double fspace = fixed ? 0.0 : data.fitting_weights[21];
 
   if (comm->me == 0)
     utils::logmesg(lmp, "**************** Begin Training Cluster Support ****************\n");
@@ -3115,6 +3122,34 @@ void FitPOD::KmeansClustering(double *points, double *centroids, int *assignment
     else
       utils::logmesg(lmp, "k-means clustering did not converge within {} iterations\n", MAX_ITER);
   }
+}
+
+// uniform B-spline gate knots between the 0.1-th and 99.9-th quantiles of the 1-D latent axis
+void FitPOD::uniform_knots(double *points, double *centroids, int NUM_POINTS, int NUM_CLUSTERS)
+{
+  const int np = comm->nprocs;
+  std::vector<int> counts(np), displs(np);
+  MPI_Allgather(&NUM_POINTS, 1, MPI_INT, counts.data(), 1, MPI_INT, world);
+  int ntot = 0;
+  for (int p = 0; p < np; p++) {
+    displs[p] = ntot;
+    ntot += counts[p];
+  }
+  std::vector<double> all((comm->me == 0) ? MAX(ntot, 1) : 1);
+  MPI_Gatherv(points, NUM_POINTS, MPI_DOUBLE, all.data(), counts.data(), displs.data(), MPI_DOUBLE,
+              0, world);
+
+  if (comm->me == 0) {
+    if (ntot < 2) error->one(FLERR, "B-spline gate: too few training atoms to place the knots");
+    std::sort(all.begin(), all.begin() + ntot);
+    const double lo = all[(size_t) (0.001 * (ntot - 1))];
+    const double hi = all[(size_t) (0.999 * (ntot - 1))];
+    for (int k = 0; k < NUM_CLUSTERS; k++)
+      centroids[k] = lo + (hi - lo) * k / (double) (NUM_CLUSTERS - 1);
+    utils::logmesg(lmp, "B-spline gate: {} uniform knots on [{:.8g}, {:.8g}]\n", NUM_CLUSTERS, lo,
+                   hi);
+  }
+  MPI_Bcast(centroids, NUM_CLUSTERS, MPI_DOUBLE, 0, world);
 }
 
 // initial centroids from equal-count chunks of all points sorted along the first component;
