@@ -3577,7 +3577,8 @@ __global__ void __launch_bounds__(64)
       const T pc = pcaiT - ck;
       const T inv_rc = (pc >= static_cast<T>(0.0)) ? irk : ilk;
       T fDk;
-      lenv_weight(pc, inv_rc, kpk, a.ctype, a.ktype, fDk, dDk[k]);
+      // the Hf instance is only used with the hat cutoff and the kernel 1/(pc^2 + kpar)
+      lenv_weight(pc, inv_rc, kpk, HF ? 0 : a.ctype, HF ? 0 : a.ktype, fDk, dDk[k]);
       Dk[k] = fDk;
       sumfDi += static_cast<TA>(fDk);
       S += static_cast<TA>(dDk[k]);
