@@ -237,6 +237,12 @@ template <typename T, typename TA> struct MegaArgs {
   TA *fdummy;   // force sink of those atoms in mega_kernel (the overflow kernel adds their forces)
   int onetype;    // 1: one atom type mapped to the one element (no type/map/rcutsq gathers)
   int *hist;    // nullptr, or the number of atoms with n pairs (n < 64) and with >= 64
+  // bsg = 1: the cubic B-spline gate (the BSG instances), with the tables of
+  // EAPOD::build_bspline_gate() as LocalEnvArgs (lenv_bspline())
+  int bsg;
+  const T *bx, *binvh, *bcoef, *binvd;
+  const int *bncell, *btab;
+  int bncellmax;
 };
 
 // byte offsets of the LDS regions of mega_kernel<S0, S1>
@@ -321,8 +327,10 @@ __host__ __device__ inline MegaLayout mega_layout(const MegaArgs<T, TA> &a)
 }
 
 // stages S0..S1 of atom i (the kernels run S0 = 0, S1 = MS_N - 1).  HF: the sizes of the Hf
-// model as constants; RESCAN: the overflow kernel (pair windows found again from the neighbors)
-template <typename T, typename TA, int S0, int S1, bool HF = false, bool RESCAN = false>
+// model as constants; RESCAN: the overflow kernel (pair windows found again from the neighbors);
+// BSG: the cubic B-spline gate (a.bsg = 1, always with a.lenv = 1)
+template <typename T, typename TA, int S0, int S1, bool HF = false, bool RESCAN = false,
+          bool BSG = false>
 __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const int i)
 {
   const MegaLayout lo = mega_layout<S0, S1>(a);
@@ -515,7 +523,7 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
     lpv1 = T(0);
   auto lpre_load = [&]() {
     const int ncct = itype * a.nCls;
-    if (lane < a.nCls) {
+    if (!BSG && (lane < a.nCls)) {
       lre = a.redges[ncct + lane];
       lle = a.ledges[ncct + lane];
       lce = a.cent[ncct + lane];
@@ -714,7 +722,7 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
   // decomposition as the multi-kernel path (4 partial sums, binary searches, lane 0)
   if constexpr (mega_has(S0, S1, MS_LOCALENV)) {
     if constexpr (LPRE_AT == MS_LOCALENV) lpre_load();
-    if (a.lenv) {
+    if (BSG || a.lenv) {
       // as localenv_wave_atom<KM = 4, PRE> of the old path: one wave, wave sums, ballots
       constexpr int KM = MEGA_KM;
       constexpr bool PRE = (LPRE_AT >= 0);
@@ -732,7 +740,9 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
       // number of right edges below pcai (lower bound), then of the left edges of the next
       // clusters at or below it, as the binary searches of localenv_pca_kernel
       int kl = 0, kni = 1;
-      if (PRE) {
+      T Pb[4], dPb[4];    // BSG: the weights of the active clusters, as localenv_wave_kernel
+      if constexpr (BSG) kni = lenv_bspline(a, pcai, itype, Pb, dPb, kl);
+      else if (PRE) {
         kl = __popcll(__ballot((lane < nCls) && (static_cast<TA>(lre) < pcai)));
         const int hi = min(kl + a.nActMax, nCls);
         kni += __popcll(__ballot((lane > kl) && (lane < hi) && (static_cast<TA>(lle) <= pcai)));
@@ -770,65 +780,82 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
 #pragma unroll
       for (int k = 0; k < KM; k++)
         if (k < kni) sumE[k] = mega_wave_sum(sumE[k]);
-      const T pcaiT = static_cast<T>(pcai);
-      const int kncct = kl + ncct;
-      TA sumfDi = 0.0, S = 0.0;
-      T Dk[KM], dDk[KM], Pk[KM];
-      T Dmax = T(0);
-      TA Er = TA(0);    // energy of the reference cluster (largest weight)
+      T Pk[KM], Ui;
+      if constexpr (BSG) {
+        // E = c0 + sum_k P_k e_k and U = sum_k dP_k e_k, as CPU and Kokkos (bounded dP)
+        TA eival = static_cast<TA>(a.cefs[nc]), ud = 0.0;
 #pragma unroll
-      for (int k = 0; k < KM; k++) {
-        Dk[k] = dDk[k] = Pk[k] = T(0);
-        if (k < kni) {
-          const int kg = k + kncct;
-          T ck, irk, ilk, kpk = T(0);
-          if (PRE && (kl + k < nCls)) {
-            ck = __shfl(lce, kl + k);
-            irk = __shfl(lirc, kl + k);
-            ilk = __shfl(lilc, kl + k);
-            if (!HF) kpk = __shfl(lkpc, kl + k);
-          } else {
-            ck = a.cent[kg];
-            irk = a.invrcut[kg];
-            ilk = a.invlcut[kg];
-            if (!HF) kpk = a.kpar[kg];
-          }
-          const T pc = pcaiT - ck;
-          const T inv_rc = (pc >= static_cast<T>(0.0)) ? irk : ilk;
-          T fDk;
-          if constexpr (HF)
-            lenv_weight_hf(pc, inv_rc, a.kp0, fDk, dDk[k]);
-          else
-            lenv_weight(pc, inv_rc, kpk, a.ctype, a.ktype, fDk, dDk[k]);
-          Dk[k] = fDk;
-          sumfDi += static_cast<TA>(fDk);
-          S += static_cast<TA>(dDk[k]);
-          if (fDk > Dmax) {
-            Dmax = fDk;
-            Er = sumE[k];
+        for (int k = 0; k < KM; k++) {
+          Pk[k] = Pb[k];
+          if (k < kni) {
+            eival += static_cast<TA>(Pb[k]) * sumE[k];
+            ud += static_cast<TA>(dPb[k]) * sumE[k];
           }
         }
-      }
-      // the Hf instances: sumfDi > 0 with more than one active cluster (with one it is unused)
-      if constexpr (HF) sumfDi = lenv_rcp(sumfDi);
-      else sumfDi = static_cast<TA>(1.0) / sumfDi;
-      // U about the reference cluster, as localenv_wave_kernel (its terms are zero)
-      TA eival = static_cast<TA>(a.cefs[nc]);
-      TA gd = 0.0, pd = 0.0;
+        if (lane == 0) a.ei[i] = static_cast<T>(eival);
+        Ui = static_cast<T>(ud);
+      } else {
+        const T pcaiT = static_cast<T>(pcai);
+        const int kncct = kl + ncct;
+        TA sumfDi = 0.0, S = 0.0;
+        T Dk[KM], dDk[KM];
+        T Dmax = T(0);
+        TA Er = TA(0);    // energy of the reference cluster (largest weight)
 #pragma unroll
-      for (int k = 0; k < KM; k++)
-        if (k < kni) {
-          Pk[k] = (kni == 1) ? static_cast<T>(1.0) : static_cast<T>(static_cast<TA>(Dk[k]) * sumfDi);
-          eival += sumE[k] * static_cast<TA>(Pk[k]);
-          const TA dk = sumE[k] - Er;
-          gd += static_cast<TA>(dDk[k]) * dk;
-          pd += static_cast<TA>(Pk[k]) * dk;
+        for (int k = 0; k < KM; k++) {
+          Dk[k] = dDk[k] = Pk[k] = T(0);
+          if (k < kni) {
+            const int kg = k + kncct;
+            T ck, irk, ilk, kpk = T(0);
+            if (PRE && (kl + k < nCls)) {
+              ck = __shfl(lce, kl + k);
+              irk = __shfl(lirc, kl + k);
+              ilk = __shfl(lilc, kl + k);
+              if (!HF) kpk = __shfl(lkpc, kl + k);
+            } else {
+              ck = a.cent[kg];
+              irk = a.invrcut[kg];
+              ilk = a.invlcut[kg];
+              if (!HF) kpk = a.kpar[kg];
+            }
+            const T pc = pcaiT - ck;
+            const T inv_rc = (pc >= static_cast<T>(0.0)) ? irk : ilk;
+            T fDk;
+            if constexpr (HF)
+              lenv_weight_hf(pc, inv_rc, a.kp0, fDk, dDk[k]);
+            else
+              lenv_weight(pc, inv_rc, kpk, a.ctype, a.ktype, fDk, dDk[k]);
+            Dk[k] = fDk;
+            sumfDi += static_cast<TA>(fDk);
+            S += static_cast<TA>(dDk[k]);
+            if (fDk > Dmax) {
+              Dmax = fDk;
+              Er = sumE[k];
+            }
+          }
         }
-      if (lane == 0) {
-        a.ei[i] = static_cast<T>(eival);
+        // the Hf instances: sumfDi > 0 with more than one active cluster (with one it is unused)
+        if constexpr (HF) sumfDi = lenv_rcp(sumfDi);
+        else sumfDi = static_cast<TA>(1.0) / sumfDi;
+        // U about the reference cluster, as localenv_wave_kernel (its terms are zero)
+        TA eival = static_cast<TA>(a.cefs[nc]);
+        TA gd = 0.0, pd = 0.0;
+#pragma unroll
+        for (int k = 0; k < KM; k++)
+          if (k < kni) {
+            Pk[k] = (kni == 1) ? static_cast<T>(1.0)
+                               : static_cast<T>(static_cast<TA>(Dk[k]) * sumfDi);
+            eival += sumE[k] * static_cast<TA>(Pk[k]);
+            const TA dk = sumE[k] - Er;
+            gd += static_cast<TA>(dDk[k]) * dk;
+            pd += static_cast<TA>(Pk[k]) * dk;
+          }
+        if (lane == 0) {
+          a.ei[i] = static_cast<T>(eival);
+        }
+        // P = 1 and U = 0 with one active cluster, as pod_local_gate()
+        Ui = (kni == 1) ? static_cast<T>(0.0) : static_cast<T>((gd - S * pd) * sumfDi);
       }
-      // P = 1 and U = 0 with one active cluster, as pod_local_gate()
-      const T Ui = (kni == 1) ? static_cast<T>(0.0) : static_cast<T>((gd - S * pd) * sumfDi);
       T cbm[2] = {T(0), T(0)};
 #pragma unroll
       for (int q = 0; q < 2; q++) {
@@ -1341,7 +1368,7 @@ template <typename T, typename TA> inline bool mega_is_hf(const MegaArgs<T, TA> 
   mega_hf_sizes(b);
   return (a.K3 == b.K3) && (a.L == b.L) && (a.nrbf3 == b.nrbf3) && (a.nrbf2 == b.nrbf2) &&
       (a.nDes == b.nDes) && (a.nl2 == b.nl2) && (a.nl3 == b.nl3) && (a.nl4 == b.nl4) &&
-      (a.nCls == b.nCls) && (a.nActMax == b.nActMax) && (a.nCoeff == b.nCoeff) &&
+      (a.nCls == b.nCls) && (a.nActMax == (a.bsg ? 4 : b.nActMax)) && (a.nCoeff == b.nCoeff) &&
       (a.jtile == b.jtile) && (a.n_pn3 == b.n_pn3) && (a.dg.nelements == 1) &&
       (a.dg.nrbf3 == 5) && (a.dg.nabf3_active == 4) && (a.dg.nrbf4 == 3) && (a.dg.nabf4 == 2) &&
       (a.dg.K3 == 20) && (a.dg.Q4 == 4) && (a.dg.do4 == 1) && (a.fc.nrbf4 == 3) &&
@@ -1349,22 +1376,22 @@ template <typename T, typename TA> inline bool mega_is_hf(const MegaArgs<T, TA> 
       (a.ft.nm2 == 4);
 }
 
-template <typename T, typename TA, int S0, int S1, bool HF = false>
+template <typename T, typename TA, int S0, int S1, bool HF = false, bool BSG = false>
 __global__ void __launch_bounds__(64) LMP_POD_MEGA_ATTR mega_kernel(const MegaArgs<T, TA> a)
 {
   extern __shared__ char lds_raw[];
   if constexpr (HF) {
     MegaArgs<T, TA> b = a;
     mega_hf_sizes(b);
-    mega_atom<T, TA, S0, S1, true>(b, lds_raw, blockIdx.x);
+    mega_atom<T, TA, S0, S1, true, false, BSG>(b, lds_raw, blockIdx.x);
   } else
-    mega_atom<T, TA, S0, S1>(a, lds_raw, blockIdx.x);
+    mega_atom<T, TA, S0, S1, false, false, BSG>(a, lds_raw, blockIdx.x);
 }
 
 // overflow kernel: the atoms left by mega_kernel because the pair pool was full (a.ovf, count
 // in flag[8]); their pair windows are found again from the neighbor list in each stage.  Rare
 // (the host grows the pool from the pairs claimed), so a grid-stride loop of a few blocks
-template <typename T, typename TA, bool HF>
+template <typename T, typename TA, bool HF, bool BSG = false>
 __global__ void __launch_bounds__(64) mega_ovf_kernel(const MegaArgs<T, TA> a)
 {
   extern __shared__ char lds_raw[];
@@ -1377,7 +1404,7 @@ __global__ void __launch_bounds__(64) mega_ovf_kernel(const MegaArgs<T, TA> a)
   b.pool_n = 0;
   for (int k = blockIdx.x; k < n; k += gridDim.x) {
     __syncthreads();
-    mega_atom<T, TA, 0, MS_N - 1, HF, true>(b, lds_raw, a.ovf[k]);
+    mega_atom<T, TA, 0, MS_N - 1, HF, true, BSG>(b, lds_raw, a.ovf[k]);
   }
 }
 
@@ -1391,16 +1418,29 @@ bool mega_launch(hipStream_t stream, const MegaArgs<T, TA> &a, int *query = null
     query[0] = lo.total;
     query[1] = 0;
     const void *k = reinterpret_cast<const void *>(mega_kernel<T, TA, S0, S1>);
-    if constexpr ((S0 == 0) && (S1 == MS_N - 1))
-      if (a.hf)
+    if constexpr ((S0 == 0) && (S1 == MS_N - 1)) {
+      if (a.bsg)
+        k = a.hf ? reinterpret_cast<const void *>(mega_kernel<T, TA, S0, S1, true, true>)
+                 : reinterpret_cast<const void *>(mega_kernel<T, TA, S0, S1, false, true>);
+      else if (a.hf)
         k = reinterpret_cast<const void *>(mega_kernel<T, TA, S0, S1, true>);
+    }
     return hipOccupancyMaxActiveBlocksPerMultiprocessor(&query[1], k, 64, (size_t) lo.total) ==
         hipSuccess;
   }
   {
     bool done = false;
     if constexpr ((S0 == 0) && (S1 == MS_N - 1)) {
-      if (a.hf) {
+      // the B-spline gate instances (a.bsg), with or without the Hf sizes
+      if (a.bsg) {
+        if (a.hf)
+          hipLaunchKernelGGL(HIP_KERNEL_NAME(mega_kernel<T, TA, S0, S1, true, true>), dim3(a.Ni),
+                             dim3(64), (size_t) lo.total, stream, a);
+        else
+          hipLaunchKernelGGL(HIP_KERNEL_NAME(mega_kernel<T, TA, S0, S1, false, true>),
+                             dim3(a.Ni), dim3(64), (size_t) lo.total, stream, a);
+        done = true;
+      } else if (a.hf) {
         hipLaunchKernelGGL(HIP_KERNEL_NAME(mega_kernel<T, TA, S0, S1, true>), dim3(a.Ni),
                            dim3(64), (size_t) lo.total, stream, a);
         done = true;
@@ -1421,12 +1461,18 @@ bool mega_ovf_launch(hipStream_t stream, const MegaArgs<T, TA> &a, const int nbl
   const MegaLayout lo = mega_layout<0, MS_N - 1>(a);
   const int g = std::max(1, std::min(nblk, a.Ni));
   bool done = false;
-  {
-    if (a.hf) {
-      hipLaunchKernelGGL(HIP_KERNEL_NAME(mega_ovf_kernel<T, TA, true>), dim3(g), dim3(64),
+  if (a.bsg) {
+    if (a.hf)
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(mega_ovf_kernel<T, TA, true, true>), dim3(g), dim3(64),
                          (size_t) lo.total, stream, a);
-      done = true;
-    }
+    else
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(mega_ovf_kernel<T, TA, false, true>), dim3(g),
+                         dim3(64), (size_t) lo.total, stream, a);
+    done = true;
+  } else if (a.hf) {
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(mega_ovf_kernel<T, TA, true>), dim3(g), dim3(64),
+                       (size_t) lo.total, stream, a);
+    done = true;
   }
   if (!done)
     hipLaunchKernelGGL(HIP_KERNEL_NAME(mega_ovf_kernel<T, TA, false>), dim3(g), dim3(64),

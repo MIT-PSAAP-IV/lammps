@@ -3172,10 +3172,11 @@ __device__ __forceinline__ void lenv_weight_hf(const T pc, const T inv_rc, const
 // the cubic B-spline gate, as PodBsplineGate and EAPOD::bspline_gate(): the weights P and
 // dP/dpca of the kn <= 4 active clusters ks..ks+kn-1 (P[k] = dP[k] = 0 for k >= kn).  the
 // four bases of the interval go to the slots of their (folded) clusters with selects and
-// constant indices, summed in the order of the CPU, so that P and dP stay in registers
-template <typename T, typename TA>
-__device__ __forceinline__ int lenv_bspline(const LocalEnvArgs &a, const TA pca, const int typei,
-                                            T (&P)[4], T (&dP)[4], int &ks)
+// constant indices, summed in the order of the CPU, so that P and dP stay in registers.  A:
+// LocalEnvArgs or MegaArgs (nCls and the b* tables)
+template <typename T, typename TA, class A>
+__device__ __forceinline__ int lenv_bspline(const A &a, const TA pca, const int typei, T (&P)[4],
+                                            T (&dP)[4], int &ks)
 {
   const int K = a.nCls;
   const T *x = static_cast<const T *>(a.bx) + (K + 2) * typei;

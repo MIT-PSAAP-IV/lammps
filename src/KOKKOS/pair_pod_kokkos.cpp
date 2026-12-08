@@ -3100,11 +3100,9 @@ bool PairPODKokkos<DeviceType>::mega_block(int gi1, int Ni)
   if constexpr (std::is_same_v<typename DeviceType::execution_space, Kokkos::HIP>) {
     int L = 0;
     while ((L + 1) * (L + 2) * (L + 3) / 6 < K3) L++;
-    // the mega kernel implements the cutoff x kernel gate only (gateType 0), the B-spline gate
-    // runs in the native local EA-POD kernels
     const bool ok = native_hip && (hip_flags & HIP_MEGA) && (hip_flags & HIP_PORT) &&
         hip_acc_used && use_hermite && use_bspline && localeapod && lenv_native_ok() &&
-        (gateType == 0) && (nelements == 1) &&
+        (nelements == 1) &&
         (nl3 > 0) && (nl4 > 0) && (nl33 == 0) && (nl34 == 0) && (nl44 == 0) && !eflag_atom &&
         !vflag_atom && (K3 <= 16 * PODHIP::MEGA_RTM) && (nrbf3 <= 4 * PODHIP::MEGA_CSM) &&
         ((L + 1) * (L + 2) * (L + 3) / 6 == K3) && (Mdesc <= 128) && (nrbf2 >= 4) &&
@@ -3224,6 +3222,19 @@ bool PairPODKokkos<DeviceType>::mega_block(int gi1, int Ni)
     // the wave-wide local EA-POD keeps at most MEGA_KM active clusters and 64 cluster tables
     // in registers; otherwise the multi-kernel decomposition (lenv 0)
     a.lenv = ((nMaxActiveClusters <= PODHIP::MEGA_KM) && (nClusters <= 64)) ? 1 : 0;
+    // the cubic B-spline gate (at most 4 active clusters, no cluster tables in registers): the
+    // BSG instances, wave-wide
+    a.bsg = (gateType == 1) ? 1 : 0;
+    if (a.bsg) {
+      a.lenv = 1;
+      a.bx = bsgate.x.data();
+      a.binvh = bsgate.invh.data();
+      a.bcoef = bsgate.coef.data();
+      a.binvd = bsgate.invd.data();
+      a.bncell = bsgate.ncell.data();
+      a.btab = bsgate.tab.data();
+      a.bncellmax = bsgate.ncellmax;
+    }
     a.spill = 1;
     a.gpr = mega_gpr.data();
     a.gprh = mega_gprh.data();
@@ -3360,17 +3371,18 @@ bool PairPODKokkos<DeviceType>::mega_block(int gi1, int Ni)
       a.frec_d = mega_frec_d.data();
     }
     // the Hf instances evaluate the gate with the hat cutoff and the kernel 1/(pc^2 + kpar),
-    // with the same kpar for all clusters (a.kp0)
-    a.hf = (PODHIP::mega_is_hf(a) && (a.ctype == 0) && (a.ktype == 0) && kpar_uniform) ? 1 : 0;
+    // with the same kpar for all clusters (a.kp0), or the B-spline gate (a.bsg)
+    a.hf = (PODHIP::mega_is_hf(a) &&
+            (a.bsg || ((a.ctype == 0) && (a.ktype == 0) && kpar_uniform))) ? 1 : 0;
     if (!a.rowmono) a.hf = 0;    // the Hf kernel needs the row table
     if (mega_hfoff) a.hf = 0;
     if (!mega_logged && (comm->me == 0)) {
       mega_logged = true;
       int q[2] = {0, 0};
       PODHIP::mega_run<KK_FLOAT, KK_ACC_FLOAT>(stream, a, q);
-      utils::logmesg(lmp, "pair pod/kk mega kernel: {} kernel, cap {}, pool {} pairs ({} atoms), "
-                     "LDS {} bytes per atom, {} atoms per CU\n", a.hf ? "Hf" : "generic", cap,
-                     a.pool_n, pool_atoms, q[0], q[1]);
+      utils::logmesg(lmp, "pair pod/kk mega kernel: {} kernel{}, cap {}, pool {} pairs ({} atoms), "
+                     "LDS {} bytes per atom, {} atoms per CU\n", a.hf ? "Hf" : "generic",
+                     a.bsg ? " (B-spline gate)" : "", cap, a.pool_n, pool_atoms, q[0], q[1]);
     }
     if (!PODHIP::mega_run<KK_FLOAT, KK_ACC_FLOAT>(stream, a))
       error->one(FLERR, "pair pod/kk mega kernel: launch failed");
