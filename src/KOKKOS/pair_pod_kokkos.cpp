@@ -2564,7 +2564,8 @@ bool PairPODKokkos<DeviceType>::hf_sizes(int Nij) const
     return (hip_flags & HIP_HF) && desc_atom && use_bspline && (nelements == 1) &&
         (K3 == H::K3) && (abf_degree == H::L) && (nrbf2 == H::nrbf2) && (Mdesc == H::nDes) &&
         (nl2 == H::nl2) && (nl3 == H::nl3) && (nl4 == H::nl4) && (nClusters == H::nCls) &&
-        (nMaxActiveClusters == H::nActMax) && (nCoeffPerElement == H::nCoeff) &&
+        (nMaxActiveClusters == ((gateType == 1) ? 4 : H::nActMax)) &&
+        (nCoeffPerElement == H::nCoeff) &&
         (nabf3_active == H::nabf3_active) && (nrbf4 == H::nrbf4) && (nabf4 == H::nabf4) &&
         (Q4 == H::Q4) && (hip_jtile == H::jtile) && hf_rows && (Nij > 2);
   }
@@ -2593,15 +2594,18 @@ void PairPODKokkos<DeviceType>::cb_strided(int Ni)
 }
 
 // true if the native local EA-POD kernels can be used: they implement the gate
-// cutoff x kernel (gateType 0, any cutoff and kernel type), not the B-spline gate
+// cutoff x kernel (gateType 0, any cutoff and kernel type) and the cubic B-spline gate
+// (gateType 1, at most 4 active clusters)
 template<class DeviceType>
 bool PairPODKokkos<DeviceType>::lenv_native_ok() const
 {
 #ifdef KOKKOS_ENABLE_HIP
   if constexpr (std::is_same_v<typename DeviceType::execution_space, Kokkos::HIP>)
-    return native_hip && (hip_flags & HIP_PORT) && (gateType == 0) &&
-        (clusterCutoffType >= 0) && (clusterCutoffType <= 1) && (clusterKernelType >= 0) &&
-        (clusterKernelType <= 1) && (nMaxActiveClusters >= 1);
+    return native_hip && (hip_flags & HIP_PORT) && (nMaxActiveClusters >= 1) &&
+        ((gateType == 1) ? (nMaxActiveClusters <= 4)
+                         : ((gateType == 0) && (clusterCutoffType >= 0) &&
+                            (clusterCutoffType <= 1) && (clusterKernelType >= 0) &&
+                            (clusterKernelType <= 1)));
 #endif
   return false;
 }
@@ -2753,6 +2757,7 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
     auto invrcut = invRightClusterRcut;
     auto ks = d_ks;
     auto kn = d_kn;
+    const bool bsg = (gateType == 1);
     // the gate settings of the native kernels
     auto lenv_args = [&]() {
       PODHIP::LocalEnvArgs la{nCls, nDes, nCoeff, nActMax, 0};
@@ -2760,10 +2765,20 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
       la.ctype = clusterCutoffType;
       la.ktype = clusterKernelType;
       la.kp0 = kpar0;
+      if (bsg) {
+        la.bx = bsgate.x.data();
+        la.binvh = bsgate.invh.data();
+        la.bcoef = bsgate.coef.data();
+        la.binvd = bsgate.invd.data();
+        la.bncell = bsgate.ncell.data();
+        la.btab = bsgate.tab.data();
+        la.bncellmax = bsgate.ncellmax;
+      }
       return la;
     };
 
-    // the native kernels implement the cutoff x kernel gate (gateType 0), see lenv_native_ok()
+    // the native kernels implement the cutoff x kernel gate (gateType 0) and the cubic B-spline
+    // gate (gateType 1, bsg), see lenv_native_ok()
     if (desc_atom) {
       // one wavefront per atom, with the 3- and 4-body descriptors (desc_atom implies
       // desc_in_lenv); the descriptors and the coefficients of atom i are [i*nDes + m]
@@ -2781,8 +2796,9 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
               cb.data(), B.data(), g, sumU.data(), proj.data(), ledges.data(), redges.data(),
               cent.data(), cefs.data(), invlcut.data(), invrcut.data(), tyai.data(), la, nl2,
               nl3, Ni, nDes, 1, (hip_flags & HIP_LENV_PRE) != 0,
-              hf_sizes(lenv_nij) && (clusterCutoffType == 0) && (clusterKernelType == 0) &&
-                  kpar_uniform))
+              hf_sizes(lenv_nij) &&
+                  (bsg || ((clusterCutoffType == 0) && (clusterKernelType == 0) && kpar_uniform)),
+              bsg))
         error->one(FLERR, "pair pod/kk: the native local EA-POD kernel failed");
       return;
     }
@@ -2797,21 +2813,27 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
       const hipStream_t stream = Kokkos::HIP().hip_stream();
       const PODHIP::LocalEnvArgs la = lenv_args();
       const bool split = (nActMax <= PODHIP::LP_KMAX);
-      const bool ok = split
-          ? (PODHIP::launch(PODHIP::localenv_pca_split_kernel<KK_FLOAT, KK_ACC_FLOAT>,
-                 PODHIP::nblocks_for(Ni, 64), 256, 0, stream, pca.data(), ks.data(), kn.data(),
-                 B.data(), proj.data(), ledges.data(), redges.data(), tyai.data(), la, Ni) &&
-             PODHIP::launch(PODHIP::localenv_atom_split_kernel<KK_FLOAT, KK_ACC_FLOAT>,
-                 PODHIP::nblocks_for(Ni, 64), 256, 0, stream, ei.data(), D.data(),
-                 dD_dpca.data(), U.data(), pca.data(), ks.data(), kn.data(), B.data(),
-                 cent.data(), cefs.data(), invlcut.data(), invrcut.data(), tyai.data(), la, Ni))
-          : (PODHIP::launch(PODHIP::localenv_pca_kernel<KK_FLOAT, KK_ACC_FLOAT>,
-                 PODHIP::nblocks_for(Ni, 256), 256, 0, stream, pca.data(), ks.data(), kn.data(),
-                 B.data(), proj.data(), ledges.data(), redges.data(), tyai.data(), la, Ni) &&
-             PODHIP::launch(PODHIP::localenv_atom_kernel<KK_FLOAT, KK_ACC_FLOAT>,
-                 PODHIP::nblocks_for(Ni, 256), 256, 0, stream, ei.data(), D.data(),
-                 dD_dpca.data(), U.data(), pca.data(), ks.data(), kn.data(), B.data(),
-                 cent.data(), cefs.data(), invlcut.data(), invrcut.data(), tyai.data(), la, Ni));
+      // the instances of the gate; the B-spline gate (BS, at most 4 active clusters) only has
+      // split ones
+      auto run = [&](auto bs) {
+        constexpr bool BS = decltype(bs)::value;
+        return (BS || split)
+            ? (PODHIP::launch(PODHIP::localenv_pca_split_kernel<KK_FLOAT, KK_ACC_FLOAT, BS>,
+                   PODHIP::nblocks_for(Ni, 64), 256, 0, stream, pca.data(), ks.data(), kn.data(),
+                   B.data(), proj.data(), ledges.data(), redges.data(), tyai.data(), la, Ni) &&
+               PODHIP::launch(PODHIP::localenv_atom_split_kernel<KK_FLOAT, KK_ACC_FLOAT, BS>,
+                   PODHIP::nblocks_for(Ni, 64), 256, 0, stream, ei.data(), D.data(),
+                   dD_dpca.data(), U.data(), pca.data(), ks.data(), kn.data(), B.data(),
+                   cent.data(), cefs.data(), invlcut.data(), invrcut.data(), tyai.data(), la, Ni))
+            : (PODHIP::launch(PODHIP::localenv_pca_kernel<KK_FLOAT, KK_ACC_FLOAT>,
+                   PODHIP::nblocks_for(Ni, 256), 256, 0, stream, pca.data(), ks.data(), kn.data(),
+                   B.data(), proj.data(), ledges.data(), redges.data(), tyai.data(), la, Ni) &&
+               PODHIP::launch(PODHIP::localenv_atom_kernel<KK_FLOAT, KK_ACC_FLOAT>,
+                   PODHIP::nblocks_for(Ni, 256), 256, 0, stream, ei.data(), D.data(),
+                   dD_dpca.data(), U.data(), pca.data(), ks.data(), kn.data(), B.data(),
+                   cent.data(), cefs.data(), invlcut.data(), invrcut.data(), tyai.data(), la, Ni));
+      };
+      const bool ok = bsg ? run(std::true_type()) : run(std::false_type());
       if (ok &&
           PODHIP::launch(PODHIP::localenv_cb_kernel<KK_FLOAT, KK_ACC_FLOAT>,
               PODHIP::nblocks_for((long) Ni * nDes, 256), 256, 0, stream, cb.data(), D.data(),
