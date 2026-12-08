@@ -3081,6 +3081,11 @@ struct LocalEnvArgs {
   // the kernel parameter of all clusters for the Hf instance of localenv_wave_kernel, which
   // the host only selects when kpar is the same for all of them (the default softening 0)
   double kp0 = 0.0;
+  // the cubic B-spline gate (environment_gate_type 1, the BSG instances): the tables of
+  // EAPOD::build_bspline_gate() (T), as PodBsplineGate
+  const void *bx = nullptr, *binvh = nullptr, *bcoef = nullptr, *binvd = nullptr;
+  const int *bncell = nullptr, *btab = nullptr;
+  int bncellmax = 0;
 };
 
 // unnormalized weight w of an active cluster and dw/dpc, as pod_local_gate() and
@@ -3162,6 +3167,57 @@ __device__ __forceinline__ void lenv_weight_hf(const T pc, const T inv_rc, const
   const T g = lenv_rcp(pc * pc + kp);
   w = f * g;
   dw = g * (dfds * inv_rc - static_cast<T>(2.0) * pc * g * f);
+}
+
+// the cubic B-spline gate, as PodBsplineGate and EAPOD::bspline_gate(): the weights P and
+// dP/dpca of the kn <= 4 active clusters ks..ks+kn-1 (P[k] = dP[k] = 0 for k >= kn).  the
+// four bases of the interval go to the slots of their (folded) clusters with selects and
+// constant indices, summed in the order of the CPU, so that P and dP stay in registers
+template <typename T, typename TA>
+__device__ __forceinline__ int lenv_bspline(const LocalEnvArgs &a, const TA pca, const int typei,
+                                            T (&P)[4], T (&dP)[4], int &ks)
+{
+  const int K = a.nCls;
+  const T *x = static_cast<const T *>(a.bx) + (K + 2) * typei;
+  const TA x0 = static_cast<TA>(x[0]);
+  if ((pca < x0) || (pca >= static_cast<TA>(x[K + 1]))) {
+    ks = (pca < x0) ? 0 : K - 1;
+#pragma unroll
+    for (int k = 0; k < 4; k++) P[k] = dP[k] = T(0);
+    P[0] = T(1);
+    return 1;
+  }
+  const int nc = a.bncell[typei];
+  int c = static_cast<int>((pca - x0) * static_cast<TA>(static_cast<const T *>(a.binvd)[typei]));
+  c = (c < 0) ? 0 : ((c > nc - 1) ? nc - 1 : c);
+  int ii = a.btab[a.bncellmax * typei + c];
+  while ((ii < K) && (pca >= static_cast<TA>(x[ii + 1]))) ii++;
+
+  const int i = ii - 1;
+  const int io = (K + 1) * typei + ii;
+  const T ih = static_cast<const T *>(a.binvh)[io];
+  const T u = static_cast<T>(pca - static_cast<TA>(x[ii])) * ih;
+  ks = (i - 1 > 0) ? i - 1 : 0;
+  const int kn = ((i + 2 < K - 1) ? i + 2 : K - 1) - ks + 1;
+  const T *cf = static_cast<const T *>(a.bcoef) + 16 * io;
+  T v[4], dv[4];
+  int kb[4];
+#pragma unroll
+  for (int b = 0; b < 4; b++) {
+    const T c0 = cf[4 * b], c1 = cf[4 * b + 1], c2 = cf[4 * b + 2], c3 = cf[4 * b + 3];
+    v[b] = c0 + u * (c1 + u * (c2 + u * c3));
+    dv[b] = (c1 + u * (static_cast<T>(2.0) * c2 + static_cast<T>(3.0) * u * c3)) * ih;
+    const int k = i - 1 + b;
+    kb[b] = ((k < 0) ? 0 : ((k > K - 1) ? K - 1 : k)) - ks;
+  }
+#pragma unroll
+  for (int k = 0; k < 4; k++) {
+    P[k] = ((((kb[0] == k) ? v[0] : T(0)) + ((kb[1] == k) ? v[1] : T(0))) +
+            ((kb[2] == k) ? v[2] : T(0))) + ((kb[3] == k) ? v[3] : T(0));
+    dP[k] = ((((kb[0] == k) ? dv[0] : T(0)) + ((kb[1] == k) ? dv[1] : T(0))) +
+             ((kb[2] == k) ? dv[2] : T(0))) + ((kb[3] == k) ? dv[3] : T(0));
+  }
+  return kn;
 }
 
 template <typename T, typename TA>
@@ -3270,7 +3326,9 @@ __global__ void __launch_bounds__(256)
 static constexpr int LP = 4;          // threads per atom
 static constexpr int LP_KMAX = 8;     // maximum number of active clusters per atom
 
-template <typename T, typename TA>
+// BSG: the active clusters of the cubic B-spline gate (lenv_bspline() of the stored pca, as
+// localenv_atom_split_kernel), not of the cluster edges
+template <typename T, typename TA, bool BSG = false>
 __global__ void __launch_bounds__(256)
     localenv_pca_split_kernel(T *__restrict__ pca, int *__restrict__ ks, int *__restrict__ kn,
                               const T *__restrict__ B, const T *__restrict__ proj,
@@ -3293,6 +3351,13 @@ __global__ void __launch_bounds__(256)
   TA pcai = part_s[0][la];
   for (int q = 1; q < LP; q++) pcai += part_s[q][la];
   pca[i] = static_cast<T>(pcai);
+  if constexpr (BSG) {
+    T P[4], dP[4];
+    int ksi;
+    kn[i] = lenv_bspline(a, static_cast<TA>(static_cast<T>(pcai)), typei, P, dP, ksi);
+    ks[i] = ksi;
+    return;
+  }
   const int ncct = typei * nCls;
   int lo = 0, hi = nCls;
   while (lo < hi) {
@@ -3313,7 +3378,7 @@ __global__ void __launch_bounds__(256)
   kn[i] = lo - ksi;
 }
 
-template <typename T, typename TA>
+template <typename T, typename TA, bool BSG = false>
 __global__ void __launch_bounds__(256)
     localenv_atom_split_kernel(T *__restrict__ ei, T *__restrict__ D, T *__restrict__ dD_dpca,
                                T *U, const T *pca, const int *__restrict__ ks,
@@ -3346,6 +3411,26 @@ __global__ void __launch_bounds__(256)
   __syncthreads();
   if ((lp != 0) || (i >= Ni)) return;
 
+  if constexpr (BSG) {
+    // the cubic B-spline gate: E = c0 + sum_k P_k e_k and U = sum_k dP_k e_k as CPU and Kokkos
+    // (bounded dP, no reference cluster)
+    T P[4], dP[4];
+    int ksb;
+    lenv_bspline(a, static_cast<TA>(pca[i]), typei, P, dP, ksb);    // ksb = kl, kn = kni
+    TA eival = static_cast<TA>(cefs[nc]), ud = 0.0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+      if (k < kni) {
+        TA sumE = part_s[0][k][la];
+        for (int q = 1; q < LP; q++) sumE += part_s[q][k][la];
+        D[i + Ni * k] = P[k];
+        eival += static_cast<TA>(P[k]) * sumE;
+        ud += static_cast<TA>(dP[k]) * sumE;
+      }
+    ei[i] = static_cast<T>(eival);
+    U[i] = static_cast<T>(ud);
+    return;
+  }
   const int kncct = kl + nCls * typei;
   TA sumfDi = 0.0, S = 0.0;
   int kr = 0;    // reference cluster: largest weight
@@ -3435,7 +3520,8 @@ __global__ void __launch_bounds__(256)
 // loaded into registers at the start, independent of the descriptors, and the coefficients of
 // the active clusters are loaded once for the sums and the force coefficients
 // HF: the sizes of the Hf model (PodHf) as constants (descriptors stored per atom)
-template <typename T, typename TA, int KM, bool PRE, bool HF>
+// BSG: the cubic B-spline gate (lenv_bspline(), KM = 4) instead of the cutoff x kernel gate
+template <typename T, typename TA, int KM, bool PRE, bool HF, bool BSG = false>
 __global__ void __launch_bounds__(64)
     localenv_wave_kernel(T *__restrict__ ei, T *__restrict__ cb, const T *__restrict__ B,
                          const DescArgs<T> g_in, const T *__restrict__ sumU,
@@ -3446,6 +3532,7 @@ __global__ void __launch_bounds__(64)
                          const LocalEnvArgs a_in, const int nl2_in, const int nl3_in,
                          const int sa_in, const int sm_in)
 {
+  static_assert(!BSG || (KM == 4), "the B-spline gate has up to 4 active clusters");
   DescArgs<T> g = g_in;
   LocalEnvArgs a = a_in;
   if constexpr (HF) {
@@ -3479,7 +3566,7 @@ __global__ void __launch_bounds__(64)
   // projection of descriptor m
   T re = T(0), le = T(0), ce = T(0), irc = T(0), ilc = T(0), kpc = T(0), pv[2] = {T(0), T(0)};
   if (PRE) {
-    if (lane < nCls) {
+    if (!BSG && (lane < nCls)) {
       re = redges[ncct + lane];
       le = ledges[ncct + lane];
       ce = cent[ncct + lane];
@@ -3538,7 +3625,9 @@ __global__ void __launch_bounds__(64)
     for (int m = lane; m < nDes; m += 64) p += static_cast<TA>(pr[m] * d_s[m]);
   const TA pcai = a.dpp ? wave_sum_dpp(p) : wave_sum(p);
   int kl = 0, kni = 1;
-  if (PRE) {
+  T Pb[4], dPb[4];    // BSG: the weights of the active clusters
+  if constexpr (BSG) kni = lenv_bspline(a, pcai, typei, Pb, dPb, kl);
+  else if (PRE) {
     kl = __popcll(__ballot((lane < nCls) && (static_cast<TA>(re) < pcai)));
     const int hi = min(kl + a.nActMax, nCls);
     kni += __popcll(__ballot((lane > kl) && (lane < hi) && (static_cast<TA>(le) <= pcai)));
@@ -3588,69 +3677,87 @@ __global__ void __launch_bounds__(64)
   for (int k = 0; k < KM; k++)
     if (k < kni) sumE[k] = a.dpp ? wave_sum_dpp(sumE[k]) : wave_sum(sumE[k]);
 
-  const T pcaiT = static_cast<T>(pcai);
-  const int kncct = kl + ncct;
-  TA sumfDi = 0.0, S = 0.0;
-  T Dk[KM], dDk[KM], Pk[KM];
-  float Dmax = 0.0f;
-  int kr = 0;    // reference cluster (largest weight)
+  TA eival;
+  T Pk[KM], Ui;
+  if constexpr (BSG) {
+    // E = c0 + sum_k P_k e_k and U = sum_k dP_k e_k, as CPU and Kokkos (bounded dP)
+    eival = static_cast<TA>(cefs[nc]);
+    TA ud = 0.0;
 #pragma unroll
-  for (int k = 0; k < KM; k++) {
-    Dk[k] = dDk[k] = Pk[k] = T(0);
-    if (k < kni) {
-      const int kg = k + kncct;
-      T ck, irk, ilk, kpk = T(0);
-      if (PRE && (kl + k < nCls)) {
-        ck = __shfl(ce, kl + k);
-        irk = __shfl(irc, kl + k);
-        ilk = __shfl(ilc, kl + k);
-        if (!HF) kpk = __shfl(kpc, kl + k);
-      } else {
-        ck = cent[kg];
-        irk = invrcut[kg];
-        ilk = invlcut[kg];
-        if (!HF) kpk = kpar[kg];
-      }
-      const T pc = pcaiT - ck;
-      const T inv_rc = (pc >= static_cast<T>(0.0)) ? irk : ilk;
-      T fDk;
-      // the Hf instance is only used with the hat cutoff, the kernel 1/(pc^2 + kpar) and the
-      // same kpar for all clusters
-      if constexpr (HF)
-        lenv_weight_hf(pc, inv_rc, static_cast<T>(a.kp0), fDk, dDk[k]);
-      else
-        lenv_weight(pc, inv_rc, kpk, a.ctype, a.ktype, fDk, dDk[k]);
-      Dk[k] = fDk;
-      sumfDi += static_cast<TA>(fDk);
-      S += static_cast<TA>(dDk[k]);
-      if (static_cast<float>(fDk) > Dmax) {
-        Dmax = static_cast<float>(fDk);
-        kr = k;
+    for (int k = 0; k < KM; k++) {
+      Pk[k] = Pb[k];
+      if (k < kni) {
+        eival += static_cast<TA>(Pb[k]) * sumE[k];
+        ud += static_cast<TA>(dPb[k]) * sumE[k];
       }
     }
+    Ui = static_cast<T>(ud);
+  } else {
+    const T pcaiT = static_cast<T>(pcai);
+    const int kncct = kl + ncct;
+    TA sumfDi = 0.0, S = 0.0;
+    T Dk[KM], dDk[KM];
+    float Dmax = 0.0f;
+    int kr = 0;    // reference cluster (largest weight)
+#pragma unroll
+    for (int k = 0; k < KM; k++) {
+      Dk[k] = dDk[k] = Pk[k] = T(0);
+      if (k < kni) {
+        const int kg = k + kncct;
+        T ck, irk, ilk, kpk = T(0);
+        if (PRE && (kl + k < nCls)) {
+          ck = __shfl(ce, kl + k);
+          irk = __shfl(irc, kl + k);
+          ilk = __shfl(ilc, kl + k);
+          if (!HF) kpk = __shfl(kpc, kl + k);
+        } else {
+          ck = cent[kg];
+          irk = invrcut[kg];
+          ilk = invlcut[kg];
+          if (!HF) kpk = kpar[kg];
+        }
+        const T pc = pcaiT - ck;
+        const T inv_rc = (pc >= static_cast<T>(0.0)) ? irk : ilk;
+        T fDk;
+        // the Hf instance is only used with the hat cutoff, the kernel 1/(pc^2 + kpar) and the
+        // same kpar for all clusters
+        if constexpr (HF)
+          lenv_weight_hf(pc, inv_rc, static_cast<T>(a.kp0), fDk, dDk[k]);
+        else
+          lenv_weight(pc, inv_rc, kpk, a.ctype, a.ktype, fDk, dDk[k]);
+        Dk[k] = fDk;
+        sumfDi += static_cast<TA>(fDk);
+        S += static_cast<TA>(dDk[k]);
+        if (static_cast<float>(fDk) > Dmax) {
+          Dmax = static_cast<float>(fDk);
+          kr = k;
+        }
+      }
+    }
+    // the Hf instance: sumfDi > 0 with more than one active cluster (with one it is not used)
+    if constexpr (HF) sumfDi = lenv_rcp(sumfDi);
+    else sumfDi = static_cast<TA>(1.0) / sumfDi;
+    // U about the reference cluster, as localenv_atom_kernel (its terms are zero); the float
+    // weight and the selection after the loop keep the register count of the Hf instance
+    eival = static_cast<TA>(cefs[nc]);
+    TA Er = sumE[0];
+#pragma unroll
+    for (int k = 1; k < KM; k++)
+      if (k == kr) Er = sumE[k];
+    TA ud = 0.0;
+#pragma unroll
+    for (int k = 0; k < KM; k++)
+      if (k < kni) {
+        Pk[k] = (kni == 1) ? static_cast<T>(1.0) : static_cast<T>(static_cast<TA>(Dk[k]) * sumfDi);
+        eival += sumE[k] * static_cast<TA>(Pk[k]);
+        ud += (static_cast<TA>(dDk[k]) - S * static_cast<TA>(Pk[k])) * (sumE[k] - Er);
+      }
+    // P = 1 with one cluster
+    Ui = (kni == 1) ? static_cast<T>(0.0) : static_cast<T>(ud * sumfDi);
   }
-  // the Hf instance: sumfDi > 0 with more than one active cluster (with one it is not used)
-  if constexpr (HF) sumfDi = lenv_rcp(sumfDi);
-  else sumfDi = static_cast<TA>(1.0) / sumfDi;
-  // U about the reference cluster, as localenv_atom_kernel (its terms are zero); the float
-  // weight and the selection after the loop keep the register count of the Hf instance
-  TA eival = static_cast<TA>(cefs[nc]);
-  TA Er = sumE[0];
-#pragma unroll
-  for (int k = 1; k < KM; k++)
-    if (k == kr) Er = sumE[k];
-  TA ud = 0.0;
-#pragma unroll
-  for (int k = 0; k < KM; k++)
-    if (k < kni) {
-      Pk[k] = (kni == 1) ? static_cast<T>(1.0) : static_cast<T>(static_cast<TA>(Dk[k]) * sumfDi);
-      eival += sumE[k] * static_cast<TA>(Pk[k]);
-      ud += (static_cast<TA>(dDk[k]) - S * static_cast<TA>(Pk[k])) * (sumE[k] - Er);
-    }
   if (lane == 0) ei[i] = static_cast<T>(eival);
 
   // force coefficients of the descriptors, as localenv_cb_kernel
-  const T Ui = (kni == 1) ? static_cast<T>(0.0) : static_cast<T>(ud * sumfDi);    // P = 1 with one cluster
   if (PRE) {
 #pragma unroll
     for (int q = 0; q < 2; q++) {
@@ -3685,10 +3792,12 @@ bool localenv_wave(hipStream_t stream, T *ei, T *cb, const T *B, const DescArgs<
                    const T *sumU, const T *proj, const T *ledges, const T *redges, const T *cent,
                    const T *cefs, const T *invlcut, const T *invrcut, const int *typeai,
                    const LocalEnvArgs &a, int nl2, int nl3, int Ni, int sa, int sm,
-                   bool pre = false, bool hf = false)
+                   bool pre = false, bool hf = false, bool bsg = false)
 {
   // hf: the caller checked the sizes, the gate type and that a.kpar is a.kp0 for all clusters
+  // bsg: the cubic B-spline gate (a.b* tables), at most 4 active clusters
   if ((Ni <= 0) || (a.nActMax > LP_KMAX) || (a.nActMax < 1)) return false;
+  if (bsg && (a.nActMax > 4)) return false;
   size_t lds = (size_t) a.nDes * sizeof(T);
   if (g.d3) lds += (size_t) g.nelements * g.K3 * g.nrbf3 * sizeof(T);
   // the Hf instance: the descriptor index tables after sumU (LMP_POD_LENV_DTAB)
@@ -3696,11 +3805,18 @@ bool localenv_wave(hipStream_t stream, T *ei, T *cb, const T *B, const DescArgs<
     lds += (size_t) (PodHf::K3 + PodHf::nabf4 + 1 + 4 * PodHf::Q4 + 1 + 2 * PodHf::nabf3_active) *
         sizeof(int);
   if (lds > 65536) return false;
-#define LMP_POD_LENV_WAVE1(KMV, PREV, H)                                                        \
-  return launch(localenv_wave_kernel<T, TA, KMV, PREV, H>, Ni, 64, lds, stream, ei, cb, B, g,    \
-                sumU, proj, ledges, redges, cent, cefs, invlcut, invrcut, typeai, a, nl2, nl3, \
-                sa, sm)
+#define LMP_POD_LENV_WAVE2(KMV, PREV, H, BS)                                                   \
+  return launch(localenv_wave_kernel<T, TA, KMV, PREV, H, BS>, Ni, 64, lds, stream, ei, cb, B, \
+                g, sumU, proj, ledges, redges, cent, cefs, invlcut, invrcut, typeai, a, nl2,   \
+                nl3, sa, sm)
+#define LMP_POD_LENV_WAVE1(KMV, PREV, H) LMP_POD_LENV_WAVE2(KMV, PREV, H, false)
 #define LMP_POD_LENV_WAVE(KMV, PREV) LMP_POD_LENV_WAVE1(KMV, PREV, false)
+  // the B-spline gate: its own instances (KM = 4), the Hf one with the sizes of the Hf model
+  if (bsg) {
+    if (hf && pre && g.d3) LMP_POD_LENV_WAVE2(4, true, true, true);
+    if (pre && (a.nDes <= 128)) LMP_POD_LENV_WAVE2(4, true, false, true);
+    LMP_POD_LENV_WAVE2(4, false, false, true);
+  }
   // the preloaded tables only with up to 4 active clusters: with 8 the kernel needs 110
   // VGPRs (4 waves) instead of 78 (6 waves)
   if (a.nActMax <= 4) {
@@ -3714,6 +3830,7 @@ bool localenv_wave(hipStream_t stream, T *ei, T *cb, const T *B, const DescArgs<
   LMP_POD_LENV_WAVE(LP_KMAX, false);
 #undef LMP_POD_LENV_WAVE
 #undef LMP_POD_LENV_WAVE1
+#undef LMP_POD_LENV_WAVE2
 }
 
 /* ----------------------------------------------------------------------
