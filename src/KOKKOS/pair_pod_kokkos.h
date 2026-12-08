@@ -373,6 +373,8 @@ class PairPODKokkos : public PairPOD {
   t_pod_1d leftClusterEdges;   // Left-hand side edge activation position for each cluster (nClusters x nelements)
   t_pod_1d rightClusterEdges;  // Right-hand side edge activation position for each cluster (nClusters x nelements)
   t_pod_1d clusterKernelPar;   // eps^2 or 1/(2 sigma^2) for each cluster (nClusters x nelements)
+  int kpar_uniform = 0;        // 1: clusterKernelPar is kpar0 for all clusters (Hf instances)
+  double kpar0 = 0.0;
   int clusterCutoffType;       // 0 = hat, 1 = C-infinity
   int clusterKernelType;       // 0 = 1/(pc^2 + eps^2), 1 = Gaussian
   int gateType;                // 0 = cutoff x kernel, 1 = cubic B-spline

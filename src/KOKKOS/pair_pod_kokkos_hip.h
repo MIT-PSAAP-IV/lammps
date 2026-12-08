@@ -3078,6 +3078,9 @@ struct LocalEnvArgs {
   // (0 hat, 1 C-infinity) and kernel type (0 1/(pc^2 + kpar), 1 exp(-kpar pc^2))
   const void *kpar = nullptr;
   int ctype = 0, ktype = 0;
+  // the kernel parameter of all clusters for the Hf instance of localenv_wave_kernel, which
+  // the host only selects when kpar is the same for all of them (the default softening 0)
+  double kp0 = 0.0;
 };
 
 // unnormalized weight w of an active cluster and dw/dpc, as pod_local_gate() and
@@ -3125,6 +3128,40 @@ __device__ __forceinline__ void lenv_weight(const T pc, const T inv_rc, const T 
   }
   w = f * g;
   dw = g * (dfds * inv_rc - static_cast<T>(2.0) * pc * h * f);
+}
+
+// 1/x for finite x > 0: for double the hardware reciprocal and two Newton steps (to an ulp of
+// the division, with fewer instructions and registers than the IEEE division sequence; in the
+// Hf instances 2 fewer VGPRs than the division)
+template <typename T> __device__ __forceinline__ T lenv_rcp(const T x)
+{
+  if constexpr (std::is_same_v<T, double>) {
+    T r = __builtin_amdgcn_rcp(x);
+    T e = fma(-x, r, static_cast<T>(1.0));
+    r = fma(r, e, r);
+    e = fma(-x, r, static_cast<T>(1.0));
+    return fma(r, e, r);
+  } else
+    return static_cast<T>(1.0) / x;
+}
+
+// lenv_weight() for the Hf instances: the hat cutoff (1 - s^4)^6 and the kernel 1/(pc^2 + kp)
+// with the same kp for all clusters (pc^2 + kp > 0, kp >= 1e-20)
+template <typename T>
+__device__ __forceinline__ void lenv_weight_hf(const T pc, const T inv_rc, const T kp, T &w,
+                                               T &dw)
+{
+  const T one = static_cast<T>(1.0);
+  const T s = pc * inv_rc;
+  const T y = s * s;
+  const T omy = one - y * y;
+  const T omy2 = omy * omy;
+  const T omy5 = omy2 * omy2 * omy;
+  const T f = omy5 * omy;
+  const T dfds = static_cast<T>(-24.0) * s * y * omy5;
+  const T g = lenv_rcp(pc * pc + kp);
+  w = f * g;
+  dw = g * (dfds * inv_rc - static_cast<T>(2.0) * pc * g * f);
 }
 
 template <typename T, typename TA>
@@ -3448,7 +3485,7 @@ __global__ void __launch_bounds__(64)
       ce = cent[ncct + lane];
       irc = invrcut[ncct + lane];
       ilc = invlcut[ncct + lane];
-      kpc = kpar[ncct + lane];
+      if (!HF) kpc = kpar[ncct + lane];    // the Hf instance: a.kp0 for all clusters
     }
 #pragma unroll
     for (int q = 0; q < 2; q++)
@@ -3562,23 +3599,27 @@ __global__ void __launch_bounds__(64)
     Dk[k] = dDk[k] = Pk[k] = T(0);
     if (k < kni) {
       const int kg = k + kncct;
-      T ck, irk, ilk, kpk;
+      T ck, irk, ilk, kpk = T(0);
       if (PRE && (kl + k < nCls)) {
         ck = __shfl(ce, kl + k);
         irk = __shfl(irc, kl + k);
         ilk = __shfl(ilc, kl + k);
-        kpk = __shfl(kpc, kl + k);
+        if (!HF) kpk = __shfl(kpc, kl + k);
       } else {
         ck = cent[kg];
         irk = invrcut[kg];
         ilk = invlcut[kg];
-        kpk = kpar[kg];
+        if (!HF) kpk = kpar[kg];
       }
       const T pc = pcaiT - ck;
       const T inv_rc = (pc >= static_cast<T>(0.0)) ? irk : ilk;
       T fDk;
-      // the Hf instance is only used with the hat cutoff and the kernel 1/(pc^2 + kpar)
-      lenv_weight(pc, inv_rc, kpk, HF ? 0 : a.ctype, HF ? 0 : a.ktype, fDk, dDk[k]);
+      // the Hf instance is only used with the hat cutoff, the kernel 1/(pc^2 + kpar) and the
+      // same kpar for all clusters
+      if constexpr (HF)
+        lenv_weight_hf(pc, inv_rc, static_cast<T>(a.kp0), fDk, dDk[k]);
+      else
+        lenv_weight(pc, inv_rc, kpk, a.ctype, a.ktype, fDk, dDk[k]);
       Dk[k] = fDk;
       sumfDi += static_cast<TA>(fDk);
       S += static_cast<TA>(dDk[k]);
@@ -3588,7 +3629,9 @@ __global__ void __launch_bounds__(64)
       }
     }
   }
-  sumfDi = static_cast<TA>(1.0) / sumfDi;
+  // the Hf instance: sumfDi > 0 with more than one active cluster (with one it is not used)
+  if constexpr (HF) sumfDi = lenv_rcp(sumfDi);
+  else sumfDi = static_cast<TA>(1.0) / sumfDi;
   // U about the reference cluster, as localenv_atom_kernel (its terms are zero); the float
   // weight and the selection after the loop keep the register count of the Hf instance
   TA eival = static_cast<TA>(cefs[nc]);
@@ -3644,6 +3687,7 @@ bool localenv_wave(hipStream_t stream, T *ei, T *cb, const T *B, const DescArgs<
                    const LocalEnvArgs &a, int nl2, int nl3, int Ni, int sa, int sm,
                    bool pre = false, bool hf = false)
 {
+  // hf: the caller checked the sizes, the gate type and that a.kpar is a.kp0 for all clusters
   if ((Ni <= 0) || (a.nActMax > LP_KMAX) || (a.nActMax < 1)) return false;
   size_t lds = (size_t) a.nDes * sizeof(T);
   if (g.d3) lds += (size_t) g.nelements * g.K3 * g.nrbf3 * sizeof(T);
