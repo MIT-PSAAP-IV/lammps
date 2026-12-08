@@ -962,26 +962,35 @@ void PairPODKokkos<DeviceType>::copy_from_pod_class(EAPOD *podptr)
   build_monomial_factors(pq_m, pq_d, K3);
 
   if (nl4 > 0) {
+    // restricted 4-body window: the active channels p4_active[a] = p0 + a are a contiguous block,
+    // because the channel degrees deg4_full[p] do not decrease with p.  The device tables keep only
+    // that block (offsets rebased to 0), so nabf4 and Q4 below count active channels and monomial
+    // triples, and every 4-body kernel indexes d4/cb4 with stride nabf4_active as the CPU (nl4).
+    const int p0 = podptr->p4_active[0];
+    for (int a = 1; a < nabf4_active; a++)
+      if (podptr->p4_active[a] != p0 + a)
+        error->all(FLERR, "pod/kk: active four-body channels are not contiguous");
+    const int q0 = podptr->pa4[p0];
+    const int Q4full = podptr->Q4;
+    nabf4 = nabf4_active;
+    Q4 = podptr->pa4[p0 + nabf4] - q0;
+
     MemKK::realloc_kokkos(pa4, "pa4", nabf4+1);
     MemKK::realloc_kokkos(pb4, "pb4", Q4*3);
     MemKK::realloc_kokkos(pc4, "pc4", Q4);
 
     auto h_pa4 = Kokkos::create_mirror_view(pa4);
-    for (int i = 0; i < nabf4+1; i++) h_pa4[i] = podptr->pa4[i];
+    for (int i = 0; i < nabf4+1; i++) h_pa4[i] = podptr->pa4[p0 + i] - q0;
     Kokkos::deep_copy(pa4, h_pa4);
 
     auto h_pb4 = Kokkos::create_mirror_view(pb4);
-    for (int i = 0; i < Q4*3; i++) h_pb4[i] = podptr->pb4[i];
+    for (int d = 0; d < 3; d++)
+      for (int i = 0; i < Q4; i++) h_pb4[i + Q4 * d] = podptr->pb4[q0 + i + Q4full * d];
     Kokkos::deep_copy(pb4, h_pb4);
 
     auto h_pc4 = Kokkos::create_mirror_view(pc4);
-    for (int i = 0; i < Q4; i++) h_pc4[i] = podptr->pc4[i];
+    for (int i = 0; i < Q4; i++) h_pc4[i] = podptr->pc4[q0 + i];
     Kokkos::deep_copy(pc4, h_pc4);
-
-    MemKK::realloc_kokkos(p4_active, "p4_active", nabf4_active);
-    auto h_p4_active = Kokkos::create_mirror_view(p4_active);
-    for (int i=0; i<nabf4_active; i++) h_p4_active[i] = podptr->p4_active[i];
-    Kokkos::deep_copy(p4_active, h_p4_active);
   }
 
   if (nl33 > 0) {
