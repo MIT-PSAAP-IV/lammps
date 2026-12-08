@@ -200,6 +200,7 @@ template <typename T, typename TA> struct MegaArgs {
   const T *proj, *ledges, *redges, *cent, *cefs, *invlcut, *invrcut;
   const T *kpar;       // the gate, as lenv_weight(): kernel parameter of each cluster,
   int ctype, ktype;    // cutoff type and kernel type
+  T kp0;               // the Hf instances: kpar of all clusters (the host checks that it is)
   int nCls, nDes, nCoeff, nActMax, nl2, nl3, nl4;
 
   // outputs
@@ -520,7 +521,7 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
       lce = a.cent[ncct + lane];
       lirc = a.invrcut[ncct + lane];
       lilc = a.invlcut[ncct + lane];
-      lkpc = a.kpar[ncct + lane];
+      if (!HF) lkpc = a.kpar[ncct + lane];    // the Hf instances: a.kp0 for all clusters
     }
     const T *pr = a.proj + itype * nDes;
     if (lane < nDes) lpv0 = pr[lane];
@@ -780,22 +781,25 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
         Dk[k] = dDk[k] = Pk[k] = T(0);
         if (k < kni) {
           const int kg = k + kncct;
-          T ck, irk, ilk, kpk;
+          T ck, irk, ilk, kpk = T(0);
           if (PRE && (kl + k < nCls)) {
             ck = __shfl(lce, kl + k);
             irk = __shfl(lirc, kl + k);
             ilk = __shfl(lilc, kl + k);
-            kpk = __shfl(lkpc, kl + k);
+            if (!HF) kpk = __shfl(lkpc, kl + k);
           } else {
             ck = a.cent[kg];
             irk = a.invrcut[kg];
             ilk = a.invlcut[kg];
-            kpk = a.kpar[kg];
+            if (!HF) kpk = a.kpar[kg];
           }
           const T pc = pcaiT - ck;
           const T inv_rc = (pc >= static_cast<T>(0.0)) ? irk : ilk;
           T fDk;
-          lenv_weight(pc, inv_rc, kpk, HF ? 0 : a.ctype, HF ? 0 : a.ktype, fDk, dDk[k]);
+          if constexpr (HF)
+            lenv_weight_hf(pc, inv_rc, a.kp0, fDk, dDk[k]);
+          else
+            lenv_weight(pc, inv_rc, kpk, a.ctype, a.ktype, fDk, dDk[k]);
           Dk[k] = fDk;
           sumfDi += static_cast<TA>(fDk);
           S += static_cast<TA>(dDk[k]);
@@ -805,7 +809,9 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
           }
         }
       }
-      sumfDi = static_cast<TA>(1.0) / sumfDi;
+      // the Hf instances: sumfDi > 0 with more than one active cluster (with one it is unused)
+      if constexpr (HF) sumfDi = lenv_rcp(sumfDi);
+      else sumfDi = static_cast<TA>(1.0) / sumfDi;
       // U about the reference cluster, as localenv_wave_kernel (its terms are zero)
       TA eival = static_cast<TA>(a.cefs[nc]);
       TA gd = 0.0, pd = 0.0;
@@ -902,7 +908,10 @@ __device__ inline void mega_atom(const MegaArgs<T, TA> &a, char *lds_raw, const 
         const T pc = pcaiT - a.cent[kg];
         const T inv_rc = (pc >= static_cast<T>(0.0)) ? a.invrcut[kg] : a.invlcut[kg];
         T fDk, dfDkdpc;
-        lenv_weight(pc, inv_rc, a.kpar[kg], HF ? 0 : a.ctype, HF ? 0 : a.ktype, fDk, dfDkdpc);
+        if constexpr (HF)
+          lenv_weight_hf(pc, inv_rc, a.kp0, fDk, dfDkdpc);
+        else
+          lenv_weight(pc, inv_rc, a.kpar[kg], a.ctype, a.ktype, fDk, dfDkdpc);
         dk_s[k] = fDk;
         ddk_s[k] = dfDkdpc;
         sumfDi += static_cast<TA>(fDk);
