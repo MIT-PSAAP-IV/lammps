@@ -309,8 +309,8 @@ class PairPODKokkos : public PairPOD {
   int nrbfmax;          // number of orthogonal radial basis functions to keep (<=ns)
   int nl1, nl2, nl3, nl4, nl33, nl34, nl44, nl;   // number of local descriptors
   int nrbf2, nrbf3, nrbf4;            // number of radial basis functions
-  int nabf3, nabf4;                   // number of angular basis functions
-  int K3, K4, Q4;                     // number of monomials
+  int nabf3, nabf4;                   // number of angular basis functions (nabf4: active channels)
+  int K3, K4, Q4;                     // number of monomials (Q4: of the active 4-body channels)
   int P3, P4;                         // angular polynomial degrees
   int nabf3_active, nabf4_active;
 
@@ -393,7 +393,7 @@ class PairPODKokkos : public PairPOD {
   t_pod_1i ind33l, ind33r; // nl33
   t_pod_1i ind34l, ind34r; // nl34
   t_pod_1i ind44l, ind44r; // nl44
-  t_pod_1i p3_active, p4_active;
+  t_pod_1i p3_active;
 
   t_pod_1i pq_f;         // [P3*K3] directions in {0,1,2,3}: 0->1.0, 1->u, 2->v, 3->w
 
