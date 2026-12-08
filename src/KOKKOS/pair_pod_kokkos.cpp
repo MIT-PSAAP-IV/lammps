@@ -942,22 +942,18 @@ void PairPODKokkos<DeviceType>::copy_from_pod_class(EAPOD *podptr)
   Kokkos::deep_copy(p3_qrange, h_p3_qrange);
 
   // active 3-body index of each monomial (or -1) and 4-body channel of each 4-body term, for
-  // the native force coefficients (HIP_FC_TABLE)
+  // the native force coefficients (HIP_FC_TABLE); fc_qp is filled with the 4-body tables below
   MemKK::realloc_kokkos(fc_qa, "pair_pod:fc_qa", K3);
-  MemKK::realloc_kokkos(fc_qp, "pair_pod:fc_qp", podptr->Q4 > 0 ? podptr->Q4 : 1);
+  MemKK::realloc_kokkos(fc_qp, "pair_pod:fc_qp", 1);
+  Kokkos::deep_copy(fc_qp, 0);
   {
     auto h_qa = Kokkos::create_mirror_view(fc_qa);
-    auto h_qp = Kokkos::create_mirror_view(fc_qp);
     for (int q = 0; q < K3; q++) h_qa[q] = -1;
     for (int a = 0; a < nabf3_active; a++) {
       const int p = podptr->p3_active[a];
       for (int q = podptr->pn3[p]; q < podptr->pn3[p + 1]; q++) h_qa[q] = a;
     }
-    for (int q = 0; q < (int) h_qp.extent(0); q++) h_qp[q] = 0;
-    for (int p = 0; p < podptr->nabf4; p++)
-      for (int q = podptr->pa4[p]; q < podptr->pa4[p + 1]; q++) h_qp[q] = p;
     Kokkos::deep_copy(fc_qa, h_qa);
-    Kokkos::deep_copy(fc_qp, h_qp);
   }
   build_monomial_factors(pq_m, pq_d, K3);
 
@@ -991,6 +987,13 @@ void PairPODKokkos<DeviceType>::copy_from_pod_class(EAPOD *podptr)
     auto h_pc4 = Kokkos::create_mirror_view(pc4);
     for (int i = 0; i < Q4; i++) h_pc4[i] = podptr->pc4[q0 + i];
     Kokkos::deep_copy(pc4, h_pc4);
+
+    MemKK::realloc_kokkos(fc_qp, "pair_pod:fc_qp", Q4 > 0 ? Q4 : 1);
+    auto h_qp = Kokkos::create_mirror_view(fc_qp);
+    for (int q = 0; q < (int) h_qp.extent(0); q++) h_qp[q] = 0;
+    for (int p = 0; p < nabf4; p++)
+      for (int q = h_pa4[p]; q < h_pa4[p + 1]; q++) h_qp[q] = p;
+    Kokkos::deep_copy(fc_qp, h_qp);
   }
 
   if (nl33 > 0) {
