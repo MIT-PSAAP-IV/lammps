@@ -820,6 +820,13 @@ void PairPODKokkos<DeviceType>::copy_from_pod_class(EAPOD *podptr)
       copy_d(leftClusterEdges, "pair_pod:leftClusterEdges", podptr->leftClusterEdges, ncce);
       copy_d(rightClusterEdges, "pair_pod:rightClusterEdges", podptr->rightClusterEdges, ncce);
       copy_d(clusterKernelPar, "pair_pod:clusterKernelPar", podptr->clusterKernelPar, ncce);
+      // the same kernel parameter for all clusters (the default softening 0 gives 1e-20 for
+      // all of them): the Hf instances of the local EA-POD kernels take it as one value
+      kpar0 = static_cast<double>(static_cast<KK_FLOAT>(podptr->clusterKernelPar[0]));
+      kpar_uniform = 1;
+      for (int q = 1; q < ncce; q++)
+        if (static_cast<KK_FLOAT>(podptr->clusterKernelPar[q]) != static_cast<KK_FLOAT>(kpar0))
+          kpar_uniform = 0;
 
       if (gateType == 1) {
         auto copy_i = [](t_pod_1i &v, const char *name, const int *src, int n) {
@@ -2752,6 +2759,7 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
       la.kpar = clusterKernelPar.data();
       la.ctype = clusterCutoffType;
       la.ktype = clusterKernelType;
+      la.kp0 = kpar0;
       return la;
     };
 
@@ -2773,7 +2781,8 @@ void PairPODKokkos<DeviceType>::blockatom_local_environment_descriptors(
               cb.data(), B.data(), g, sumU.data(), proj.data(), ledges.data(), redges.data(),
               cent.data(), cefs.data(), invlcut.data(), invrcut.data(), tyai.data(), la, nl2,
               nl3, Ni, nDes, 1, (hip_flags & HIP_LENV_PRE) != 0,
-              hf_sizes(lenv_nij) && (clusterCutoffType == 0) && (clusterKernelType == 0)))
+              hf_sizes(lenv_nij) && (clusterCutoffType == 0) && (clusterKernelType == 0) &&
+                  kpar_uniform))
         error->one(FLERR, "pair pod/kk: the native local EA-POD kernel failed");
       return;
     }
