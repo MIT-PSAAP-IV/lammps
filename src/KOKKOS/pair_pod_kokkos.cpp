@@ -47,8 +47,9 @@ static constexpr int POD_MAX_NRBF  = 8;   // max nrbf3 held in registers
 static constexpr int POD_MAX_NELEM = 2;   // max nelements in the fused sum
 static constexpr int POD_MAX_DEG   = 4;   // max monomial degree (P3)
 static constexpr int POD_MAX_ACT_CLS = 8; // max active clusters
-static constexpr int POD_FC_TEAM = 256;       // team size of forcecoeff34() on GPUs
-static constexpr int POD_FC_ATOMS = 16;       // max atoms per team of forcecoeff34()
+static constexpr int POD_FC_TEAM = 256;       // team size of forcecoeff34()/fourbodydesc() on GPUs
+static constexpr int POD_FC_ITEMS = 400;      // fc entries per team aimed at in forcecoeff34()
+static constexpr int POD_FC_ATOMS = 16;       // max atoms per team of fourbodydesc()
 static constexpr int POD_FC_SCRATCH = 16384;  // scratch bytes per team aimed at
 
 // monomial direction table: 0 -> 1, 1 -> u, 2 -> v, 3 -> w
@@ -1543,7 +1544,7 @@ void PairPODKokkos<DeviceType>::build_gather_tables()
    fused 3- and 4-body force coefficients (gather form):
    fc = d (3-body + 4-body energy) / d sumU, layout [i][m][k][e] as sumU.
 
-   one team per POD_FC_ATOMS-or-fewer consecutive atoms: their sumU slices
+   one team per few consecutive atoms (POD_FC_ITEMS): their sumU slices
    and their cb3/cb4 coefficients are staged in scratch (rows of the U
    slices padded to an odd stride against bank conflicts), each thread
    forms whole entries fc(s) from the gather tables of
@@ -1572,9 +1573,11 @@ void PairPODKokkos<DeviceType>::forcecoeff34(t_pod_1d l_fc, t_pod_1d l_cb3, t_po
                        Kokkos::MemoryTraits<Kokkos::Unmanaged>> t_scratch;
   typedef Kokkos::TeamPolicy<DeviceType> t_policy;
 
+  // atoms per team: about POD_FC_ITEMS entries of fc per team (best on MI300A for 100 to 280
+  // entries per atom), within the scratch budget
   int G = 1;
   if (!host_flag)
-    G = std::max(1, std::min(POD_FC_ATOMS, POD_FC_SCRATCH /
+    G = std::max(1, std::min((POD_FC_ITEMS + NR * NK - 1) / (NR * NK), POD_FC_SCRATCH /
                              static_cast<int>(sizeof(KK_FLOAT) * per_atom)));
   const int nteams = (Ni + G - 1) / G;
   const size_t bytes = t_scratch::shmem_size(static_cast<size_t>(G) * per_atom);
