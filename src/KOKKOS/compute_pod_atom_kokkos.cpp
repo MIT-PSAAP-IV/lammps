@@ -448,13 +448,7 @@ void ComputePODAtomKokkos<DeviceType>::pair_force_pass(int Ni, int Nij)
   if (p->nl34 > 0) p->crossdesc_reduction(cb3, cb4, cb34, d3, d4, p->ind34l, p->ind34r, p->nl34, Ni);
   if (p->nl44 > 0) p->crossdesc_reduction(cb4, cb4, cb44, d4, d4, p->ind44l, p->ind44r, p->nl44, Ni);
 
-  p->set_array_to_zero(p->forcecoeff, p->nelements * p->nrbf3 * p->K3 * Ni);
-  if (p->nl3 > 0)
-    p->threebody_forcecoeff(p->forcecoeff, cb3, p->sumU, p->pc3, p->pn3, p->p3_active,
-                            p->nelements, p->nrbf3, p->nabf3_active, p->K3, Ni);
-  if (p->nl4 > 0)
-    p->fourbody_forcecoeff(p->forcecoeff, cb4, p->sumU, p->pa4, p->pb4, p->pc4, p->nelements,
-                           p->nrbf3, p->nrbf4, p->nabf4, p->K3, p->Q4, Ni);
+  p->forcecoeff34(p->forcecoeff, cb3, cb4, Ni);
 
   Kokkos::deep_copy(d_fij, 0.0);
   p->allbody_forces(cb2, Ni, Nij);     // fused 2-body + many-body -> d_fij rows
