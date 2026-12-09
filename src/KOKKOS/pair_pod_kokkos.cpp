@@ -37,6 +37,7 @@
 #include <utility>
 #include <type_traits>
 #include <algorithm>
+#include <array>
 #include <vector>
 
 #include "eapod.h"
@@ -52,6 +53,9 @@ static constexpr int POD_MAX_NRBF  = 8;   // max nrbf3 held in registers
 static constexpr int POD_MAX_NELEM = 2;   // max nelements in the fused sum
 static constexpr int POD_MAX_DEG   = 4;   // max monomial degree (P3)
 static constexpr int POD_MAX_ACT_CLS = 8; // max active clusters
+static constexpr int POD_FC_TEAM = 256;       // team size of forcecoeff34() on GPUs
+static constexpr int POD_FC_ATOMS = 16;       // max atoms per team of forcecoeff34()
+static constexpr int POD_FC_SCRATCH = 16384;  // scratch bytes per team aimed at
 
 // monomial direction table: 0 -> 1, 1 -> u, 2 -> v, 3 -> w
 KOKKOS_FORCEINLINE_FUNCTION
@@ -1053,6 +1057,8 @@ void PairPODKokkos<DeviceType>::copy_from_pod_class(EAPOD *podptr)
     Kokkos::deep_copy(fc_qp, h_qp);
   }
 
+  build_gather_tables();
+
   if (nl33 > 0) {
     MemKK::realloc_kokkos(ind33l, "pair_pod:ind33l", nl33);
     MemKK::realloc_kokkos(ind33r, "pair_pod:ind33r", nl33);
@@ -2024,159 +2030,313 @@ void PairPODKokkos<DeviceType>::threebodydesc(t_pod_1d d3, t_pod_1d l_sumU, t_po
   }
 }
 
-template<class DeviceType>
-void PairPODKokkos<DeviceType>::threebody_forcecoeff(t_pod_1d fb3, t_pod_1d cb3,
-    t_pod_1d l_sumU, t_pod_1i l_pc3, t_pod_1i l_pn3, t_pod_1i l_p3_active,
-    int l_nelements, int l_nrbf3, int l_nabf3_active, int l_K3, int Ni)
-{
-  const int totalIterations = Ni * l_nrbf3 * l_nabf3_active;
-  if (l_nelements==1) {
-    Kokkos::parallel_for("threebody_forcecoeff1", Kokkos::RangePolicy<DeviceType>(0, totalIterations), KOKKOS_LAMBDA(int idx) {
-      const int a =  idx % l_nabf3_active;
-      const int m = (idx / l_nabf3_active) % l_nrbf3;
-      const int i =  idx / (l_nabf3_active * l_nrbf3);
-      const int idxU = l_K3 * (m + l_nrbf3*i);
-      const KK_FLOAT c3 = (KK_FLOAT)2.0 * cb3(i + Ni*(a + l_nabf3_active*m));
-      const int p = l_p3_active(a);
-      const int n1 = l_pn3(p);
-      const int n2 = l_pn3(p + 1);
-      for (int q = n1; q < n2; q++) {
-        fb3(q + idxU) += c3 * static_cast<KK_FLOAT>(l_pc3(q)) * l_sumU(q + idxU);
-      }
-    });
-  }
-  else {
-    Kokkos::parallel_for("threebody_forcecoeff2", Kokkos::RangePolicy<DeviceType>(0, totalIterations), KOKKOS_LAMBDA(const int idx) {
-      const int a =  idx % l_nabf3_active;
-      const int m = (idx / l_nabf3_active) % l_nrbf3;
-      const int i =  idx / (l_nabf3_active * l_nrbf3);
-      const int N3 = Ni * l_nabf3_active * l_nrbf3;
-      const int nim = i + Ni * (a + l_nabf3_active * m);
-      const int baseKMI = l_nelements * l_K3 * (m + l_nrbf3 * i);
+/* ----------------------------------------------------------------------
+   gather tables of forcecoeff34() and fourbodydesc(), built once on the
+   host.  with the slots s = e + nelements*k of one row (atom i, radial
+   function m) of sumU,
 
-      const int p = l_p3_active(a);
-      const int n1  = l_pn3(p);
-      const int n2  = l_pn3(p + 1);
-      for (int q = n1; q < n2; ++q) {
-        const int pk = l_pc3[q];
-        const int idxU = baseKMI + l_nelements * q;
-        int em = nim;
-        for (int i1 = 0; i1 < l_nelements; ++i1) {
-          const KK_FLOAT u1 = l_sumU[idxU + i1];
-          for (int i2 = i1; i2 < l_nelements; ++i2, em+=N3) {
-            const KK_FLOAT w = static_cast<KK_FLOAT>(pk) * cb3[em];
-            const KK_FLOAT u2 = l_sumU[idxU + i2];
+     fc(s) = sum over row s of fc3: coef * cb3(cbx + nabf3_active*m) * U(b)
+           + sum over row s of fc4: coef * cb4(cbx + nabf4*m) * U(a) * U(b)
 
-            fb3[idxU + i2] += w * u1;
-            fb3[idxU + i1] += w * u2;
-          }
-        }
-      }
-    });
-  }
-}
+   (the second sum only for m < nrbf4), i.e. the derivatives of the 3-body
+   and 4-body descriptors with respect to U(s), the same terms that
+   threebody_forcecoeff() and fourbody_forcecoeff() scattered.  equal terms
+   are merged (integer coefficients: exact), so e.g. the 3-body term of an
+   element pair (e, e) has coef = 2 pc3(k).  the tables cover the active
+   3-body channels and the compacted (active) 4-body tables only.  the
+   table of fourbodydesc() lists the terms of each 4-body descriptor row
+   (channel p, element triple t) with their slots sorted.
+------------------------------------------------------------------------- */
 
 template<class DeviceType>
-void PairPODKokkos<DeviceType>::fourbodydesc(t_pod_1d d4,  t_pod_1d l_sumU, t_pod_1i l_pa4, t_pod_1i l_pb4,
-    t_pod_1i l_pc4, int l_nelements, int l_nrbf3, int l_nrbf4, int l_nabf4, int l_K3, int l_Q4, int Ni)
+void PairPODKokkos<DeviceType>::build_gather_tables()
 {
-  const int totalIterations = l_nrbf4 * Ni;
-  Kokkos::parallel_for("fourbodydesc", Kokkos::RangePolicy<DeviceType>(0,totalIterations), KOKKOS_LAMBDA(int idx) {
-    const int m = idx % l_nrbf4;
-    const int i = idx / l_nrbf4;
-    const int NiAR4 = Ni * l_nabf4 * l_nrbf4;
-    const int idxU = l_nelements * l_K3 * (m + l_nrbf3 * i);
-    const int iNiA4m = i + Ni * l_nabf4 * m;
-    for (int p = 0; p < l_nabf4; p++) {
-      int n1 = l_pa4(p);
-      int n2 = l_pa4(p + 1);
-      int k = iNiA4m + Ni * p;
-      for (int i1 = 0; i1 < l_nelements; i1++) {
-        for (int i2 = i1; i2 < l_nelements; i2++) {
-          for (int i3 = i2; i3 < l_nelements; i3++) {
-            KK_ACC_FLOAT tmp = 0.0;
-            for (int q = n1; q < n2; q++) {
-              int c = l_pc4(q);
-              int j1 = l_pb4(q);
-              int j2 = l_pb4(q + l_Q4);
-              int j3 = l_pb4(q + 2 * l_Q4);
-              tmp += static_cast<KK_ACC_FLOAT>(static_cast<KK_FLOAT>(c) * l_sumU(idxU + i1 + l_nelements * j1) * l_sumU(idxU + i2 + l_nelements * j2) * l_sumU(idxU + i3 + l_nelements * j3));
-            }
-            d4(k) = static_cast<KK_FLOAT>(tmp);
-            k += NiAR4;
-          }
-        }
+  // host copies of the 3-body tables and of the compacted 4-body tables
+  auto h_pn3 = Kokkos::create_mirror_view_and_copy(LMPHostType(), pn3);
+  auto h_pc3 = Kokkos::create_mirror_view_and_copy(LMPHostType(), pc3);
+  auto h_p3_active = Kokkos::create_mirror_view_and_copy(LMPHostType(), p3_active);
+  auto h_pa4 = Kokkos::create_mirror_view_and_copy(LMPHostType(), pa4);
+  auto h_pb4 = Kokkos::create_mirror_view_and_copy(LMPHostType(), pb4);
+  auto h_pc4 = Kokkos::create_mirror_view_and_copy(LMPHostType(), pc4);
+
+  const int ne = nelements;
+  const int nslot = ne * K3;
+
+  // the element pairs i1 <= i2 and triples i1 <= i2 <= i3 in the order of the descriptors
+  std::vector<int> e2, e3;
+  for (int i1 = 0; i1 < ne; i1++)
+    for (int i2 = i1; i2 < ne; i2++) {
+      e2.push_back(i1);
+      e2.push_back(i2);
+      for (int i3 = i2; i3 < ne; i3++) {
+        e3.push_back(i1);
+        e3.push_back(i2);
+        e3.push_back(i3);
       }
     }
-  });
+  const int npair = static_cast<int>(e2.size()) / 2;
+  const int ntrip = static_cast<int>(e3.size()) / 3;
+
+  // per row: entries {a, b, cbx, coef}; the 3-body entries use a = b; the 4-body descriptor
+  // rows p + nabf4*n hold {a1, a2, a3, coef}
+  using entry = std::array<int, 4>;
+  std::vector<std::vector<entry>> t3(nslot), t4(nslot), td((nl4 > 0) ? nabf4 * ntrip : 0);
+
+  if (nl3 > 0) {
+    for (int a = 0; a < nabf3_active; a++) {
+      const int p = h_p3_active[a];
+      for (int q = h_pn3[p]; q < h_pn3[p + 1]; q++)
+        for (int n = 0; n < npair; n++) {
+          const int s1 = e2[2 * n] + ne * q;
+          const int s2 = e2[2 * n + 1] + ne * q;
+          const int cbx = a + nabf3_active * nrbf3 * n;
+          t3[s1].push_back({s2, s2, cbx, h_pc3[q]});
+          t3[s2].push_back({s1, s1, cbx, h_pc3[q]});
+        }
+    }
+  }
+
+  if (nl4 > 0) {
+    for (int p = 0; p < nabf4; p++)
+      for (int q = h_pa4[p]; q < h_pa4[p + 1]; q++) {
+        const int j1 = h_pb4[q], j2 = h_pb4[q + Q4], j3 = h_pb4[q + 2 * Q4];
+        for (int n = 0; n < ntrip; n++) {
+          const int s1 = e3[3 * n] + ne * j1;
+          const int s2 = e3[3 * n + 1] + ne * j2;
+          const int s3 = e3[3 * n + 2] + ne * j3;
+          const int cbx = p + nabf4 * nrbf4 * n;
+          t4[s1].push_back({std::min(s2, s3), std::max(s2, s3), cbx, h_pc4[q]});
+          t4[s2].push_back({std::min(s1, s3), std::max(s1, s3), cbx, h_pc4[q]});
+          t4[s3].push_back({std::min(s1, s2), std::max(s1, s2), cbx, h_pc4[q]});
+          const int lo = std::min({s1, s2, s3}), hi = std::max({s1, s2, s3});
+          td[p + nabf4 * n].push_back({lo, s1 + s2 + s3 - lo - hi, hi, h_pc4[q]});
+        }
+      }
+  }
+
+  // sort each row by (cbx, a, b), merge equal terms, and copy the CSR tables to the device
+  auto pack = [](std::vector<std::vector<entry>> &t, t_pod_1i &row, t_pod_1i &ent,
+                 const int width, const char *rname, const char *ename) {
+    const int nrow = static_cast<int>(t.size());
+    std::vector<int> r(nrow + 1, 0), e;
+    for (int s = 0; s < nrow; s++) {
+      auto &v = t[s];
+      std::sort(v.begin(), v.end(), [](const entry &x, const entry &y) {
+        if (x[2] != y[2]) return x[2] < y[2];
+        if (x[0] != y[0]) return x[0] < y[0];
+        return x[1] < y[1];
+      });
+      size_t n = 0;
+      for (size_t k = 0; k < v.size(); k++) {
+        if (n && (v[n - 1][0] == v[k][0]) && (v[n - 1][1] == v[k][1]) && (v[n - 1][2] == v[k][2]))
+          v[n - 1][3] += v[k][3];
+        else
+          v[n++] = v[k];
+      }
+      v.resize(n);
+      for (auto &x : v) {
+        if (x[3] == 0) continue;
+        if (width == 4) e.push_back(x[0]);
+        e.push_back(x[1]);
+        e.push_back(x[2]);
+        e.push_back(x[3]);
+      }
+      r[s + 1] = static_cast<int>(e.size()) / width;
+    }
+    MemKK::realloc_kokkos(row, rname, nrow + 1);
+    MemKK::realloc_kokkos(ent, ename, std::max(static_cast<int>(e.size()), 1));
+    auto h_row = Kokkos::create_mirror_view(row);
+    auto h_ent = Kokkos::create_mirror_view(ent);
+    for (int s = 0; s <= nrow; s++) h_row[s] = r[s];
+    for (size_t k = 0; k < e.size(); k++) h_ent[k] = e[k];
+    Kokkos::deep_copy(row, h_row);
+    Kokkos::deep_copy(ent, h_ent);
+  };
+  pack(t3, fc3_row, fc3_ent, 3, "pair_pod:fc3_row", "pair_pod:fc3_ent");
+  pack(t4, fc4_row, fc4_ent, 4, "pair_pod:fc4_row", "pair_pod:fc4_ent");
+  pack(td, d4_row, d4_ent, 4, "pair_pod:d4_row", "pair_pod:d4_ent");
 }
 
+/* ----------------------------------------------------------------------
+   fused 3- and 4-body force coefficients (gather form):
+   fc = d (3-body + 4-body energy) / d sumU, layout [i][m][k][e] as sumU.
+
+   one team per POD_FC_ATOMS-or-fewer consecutive atoms: their sumU slices
+   and their cb3/cb4 coefficients are staged in scratch (rows of the U
+   slices padded to an odd stride against bank conflicts), each thread
+   forms whole entries fc(s) from the gather tables of
+   build_gather_tables() and writes them to scratch once, and the team then
+   stores its contiguous fc block with coalesced writes.  there is no
+   zeroing pass and no read-modify-write of fc.  the item order (m fastest,
+   then atom, then slot) lets the threads of a wavefront walk the same
+   table row.  the low-coordination tests are in cb3/cb4 (lowcoord_zero).
+------------------------------------------------------------------------- */
+
 template<class DeviceType>
-void PairPODKokkos<DeviceType>::fourbody_forcecoeff(t_pod_1d fb4, t_pod_1d cb4,
-    t_pod_1d l_sumU, t_pod_1i l_pa4, t_pod_1i l_pb4, t_pod_1i l_pc4, int l_nelements,
-        int l_nrbf3, int l_nrbf4, int l_nabf4, int l_K3, int l_Q4, int Ni)
+void PairPODKokkos<DeviceType>::forcecoeff34(t_pod_1d l_fc, t_pod_1d l_cb3, t_pod_1d l_cb4,
+                                              const int Ni)
 {
-  const int totalIterations = l_nrbf4 * Ni;
-  if (l_nelements==1) {
-    Kokkos::parallel_for("fourbody_forcecoeff1", Kokkos::RangePolicy<DeviceType>(0,totalIterations), KOKKOS_LAMBDA(int idx) {
-      int i = idx / l_nrbf4;
-      int m = idx % l_nrbf4;
-      int idxU = l_K3 * (m + l_nrbf3 * i);
-      int iAm = i + Ni * l_nabf4 * m;
-      for (int p = 0; p < l_nabf4; p++) {
-        int n1 = l_pa4(p);
-        int n2 = l_pa4(p + 1);
-        KK_FLOAT c4 = cb4(iAm + Ni*p);
-        for (int q = n1; q < n2; q++) {
-          KK_FLOAT c = c4 * static_cast<KK_FLOAT>(l_pc4(q));
-          int j1 = idxU + l_pb4(q);
-          int j2 = idxU + l_pb4(q + l_Q4);
-          int j3 = idxU + l_pb4(q + 2 * l_Q4);
-          KK_FLOAT c1 = l_sumU(j1);
-          KK_FLOAT c2 = l_sumU(j2);
-          KK_FLOAT c3 = l_sumU(j3);
-          fb4[j3] += c * c1 * c2;
-          fb4[j2] += c * c1 * c3;
-          fb4[j1] += c * c2 * c3;
+  const int NK = nelements * K3;    // slots of one row (atom, radial function)
+  const int NR = nrbf3;
+  if ((NR <= 0) || (NK <= 0) || (Ni <= 0)) return;
+
+  const int NR4 = (nl4 > 0) ? std::min(nrbf4, NR) : 0;    // rows with 4-body terms
+  const int S = NK | 1;                                    // padded scratch row stride
+  const int n3 = std::max(nl3, 0), n4 = std::max(nl4, 0);
+  const int nA3 = nabf3_active, nA4 = nabf4;
+  const int per_atom = 2 * NR * S + n3 + n4;               // scratch values per atom
+
+  typedef Kokkos::View<KK_FLOAT*, typename DeviceType::scratch_memory_space,
+                       Kokkos::MemoryTraits<Kokkos::Unmanaged>> t_scratch;
+  typedef Kokkos::TeamPolicy<DeviceType> t_policy;
+
+  int G = 1;
+  if (!host_flag)
+    G = std::max(1, std::min(POD_FC_ATOMS, POD_FC_SCRATCH /
+                             static_cast<int>(sizeof(KK_FLOAT) * per_atom)));
+  const int nteams = (Ni + G - 1) / G;
+  const size_t bytes = t_scratch::shmem_size(static_cast<size_t>(G) * per_atom);
+  const int level = (bytes <= static_cast<size_t>(t_policy::scratch_size_max(0))) ? 0 : 1;
+  const int ts = host_flag ? 1 : POD_FC_TEAM;
+
+  auto l_sumU = sumU;
+  auto r3 = fc3_row;  auto e3 = fc3_ent;
+  auto r4 = fc4_row;  auto e4 = fc4_ent;
+
+  t_policy policy(nteams, ts);
+  Kokkos::parallel_for("forcecoeff34", policy.set_scratch_size(level, Kokkos::PerTeam(bytes)),
+    KOKKOS_LAMBDA(const typename t_policy::member_type &team) {
+      const int i0 = team.league_rank() * G;
+      const int na = (Ni - i0 < G) ? Ni - i0 : G;
+      const int nload = na * NR * NK;
+      const int base = i0 * NR * NK;
+      t_scratch scr(team.team_scratch(level), static_cast<size_t>(G) * per_atom);
+      KK_FLOAT *us = scr.data();
+      KK_FLOAT *fs = us + G * NR * S;
+      KK_FLOAT *c3s = fs + G * NR * S;
+      KK_FLOAT *c4s = c3s + G * n3;
+
+      Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nload), [&](const int x) {
+        us[(x / NK) * S + x % NK] = l_sumU(base + x);
+      });
+      Kokkos::parallel_for(Kokkos::TeamThreadRange(team, na * n3), [&](const int x) {
+        const int g = x % na;
+        const int k = x / na;
+        c3s[g * n3 + k] = l_cb3(i0 + g + Ni * k);
+      });
+      Kokkos::parallel_for(Kokkos::TeamThreadRange(team, na * n4), [&](const int x) {
+        const int g = x % na;
+        const int k = x / na;
+        c4s[g * n4 + k] = l_cb4(i0 + g + Ni * k);
+      });
+      team.team_barrier();
+
+      // entry s of row (g, m)
+      auto entry = [&](const int g, const int m, const int s, const bool do4) {
+        const int row = (g * NR + m) * S;
+        const KK_FLOAT *u = us + row;
+        KK_ACC_FLOAT acc = 0.0;
+        const KK_FLOAT *c3 = c3s + g * n3 + nA3 * m;
+        for (int r = r3(s); r < r3(s + 1); r++) {
+          const KK_FLOAT c = static_cast<KK_FLOAT>(e3(3 * r + 2));
+          acc += static_cast<KK_ACC_FLOAT>(c * c3[e3(3 * r + 1)] * u[e3(3 * r)]);
         }
-      }
-    });
-  }
-  else {
-    const int N3 = Ni * l_nabf4 * l_nrbf4;
-    Kokkos::parallel_for("fourbody_forcecoeff2", Kokkos::RangePolicy<DeviceType>(0,totalIterations), KOKKOS_LAMBDA(int idx) {
-      int i = idx / l_nrbf4;
-      int m = idx % l_nrbf4;
-      int idxU = l_nelements * l_K3 * (m + l_nrbf3 * i);
-      int iAm = i + Ni * l_nabf4 * m;
-      for (int p = 0; p < l_nabf4; p++)  {
-        int n1 = l_pa4(p);
-        int n2 = l_pa4(p + 1);
-        int jpm = iAm + Ni*p;
-        for (int q = n1; q < n2; q++) {
-          int idx1 = idxU + l_nelements * l_pb4(q);
-          int idx2 = idxU + l_nelements * l_pb4(q + l_Q4);
-          int idx3 = idxU + l_nelements * l_pb4(q + 2 * l_Q4);
-          int c = l_pc4(q);
-          int k = jpm;
-          for (int i1 = 0; i1 < l_nelements; i1++) {
-            KK_FLOAT c1 = l_sumU[idx1 + i1];
-            for (int i2 = i1; i2 < l_nelements; i2++) {
-              KK_FLOAT c2 = l_sumU[idx2 + i2];
-              for (int i3 = i2; i3 < l_nelements; i3++) {
-                KK_FLOAT c3 = l_sumU[idx3 + i3];
-                KK_FLOAT c4 = static_cast<KK_FLOAT>(c) * cb4[k];
-                fb4[idx3 + i3] += c4*(c1 * c2);
-                fb4[idx2 + i2] += c4*(c1 * c3);
-                fb4[idx1 + i1] += c4*(c2 * c3);
-                k += N3;
-              }
-            }
+        if (do4) {
+          const KK_FLOAT *c4 = c4s + g * n4 + nA4 * m;
+          for (int r = r4(s); r < r4(s + 1); r++) {
+            const KK_FLOAT c = static_cast<KK_FLOAT>(e4(4 * r + 3)) * c4[e4(4 * r + 2)];
+            acc += static_cast<KK_ACC_FLOAT>(c * u[e4(4 * r)] * u[e4(4 * r + 1)]);
           }
         }
-      }
+        fs[row + s] = static_cast<KK_FLOAT>(acc);
+      };
+
+      // 3- and 4-body rows m < NR4, then 3-body only rows NR4 <= m < NR
+      Kokkos::parallel_for(Kokkos::TeamThreadRange(team, na * NR4 * NK), [&](const int x) {
+        const int y = x / NR4;
+        entry(y % na, x % NR4, y / na, true);
+      });
+      const int NR3 = NR - NR4;
+      Kokkos::parallel_for(Kokkos::TeamThreadRange(team, na * NR3 * NK), [&](const int x) {
+        const int y = x / NR3;
+        entry(y % na, NR4 + x % NR3, y / na, false);
+      });
+      team.team_barrier();
+
+      Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nload), [&](const int x) {
+        l_fc(base + x) = fs[(x / NK) * S + x % NK];
+      });
     });
-  }
+}
+
+/* ----------------------------------------------------------------------
+   four-body descriptors (gather form): d4(i + Ni*(p + nabf4*(m + nrbf4*t)))
+   = sum over row p + nabf4*t of d4_ent: coef * U(a1) U(a2) U(a3) in row
+   (i, m) of sumU (table of build_gather_tables(), compacted channels p,
+   element triples t).  one team per POD_FC_ATOMS-or-fewer consecutive
+   atoms with their sumU rows m < nrbf4 in scratch (padded as in
+   forcecoeff34()); the item order (atom fastest, then m, then table row)
+   gives contiguous stores of consecutive atoms and lets the threads of a
+   wavefront walk the same table row.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+void PairPODKokkos<DeviceType>::fourbodydesc(t_pod_1d d4, t_pod_1d l_sumU, const int Ni)
+{
+  const int NK = nelements * K3;
+  const int NR = nrbf3;
+  const int NR4 = nrbf4;
+  const int nrow = static_cast<int>(d4_row.extent(0)) - 1;    // nabf4 * element triples
+  if ((NR4 <= 0) || (NK <= 0) || (nrow <= 0) || (Ni <= 0)) return;
+
+  const int S = NK | 1;
+  const int nA4 = nabf4;
+  const int per_atom = NR4 * S;
+
+  typedef Kokkos::View<KK_FLOAT*, typename DeviceType::scratch_memory_space,
+                       Kokkos::MemoryTraits<Kokkos::Unmanaged>> t_scratch;
+  typedef Kokkos::TeamPolicy<DeviceType> t_policy;
+
+  int G = 1;
+  if (!host_flag)
+    G = std::max(1, std::min(POD_FC_ATOMS, POD_FC_SCRATCH /
+                             static_cast<int>(sizeof(KK_FLOAT) * per_atom)));
+  const int nteams = (Ni + G - 1) / G;
+  const size_t bytes = t_scratch::shmem_size(static_cast<size_t>(G) * per_atom);
+  const int level = (bytes <= static_cast<size_t>(t_policy::scratch_size_max(0))) ? 0 : 1;
+  const int ts = host_flag ? 1 : POD_FC_TEAM;
+
+  auto rw = d4_row;  auto ew = d4_ent;
+
+  t_policy policy(nteams, ts);
+  Kokkos::parallel_for("fourbodydesc", policy.set_scratch_size(level, Kokkos::PerTeam(bytes)),
+    KOKKOS_LAMBDA(const typename t_policy::member_type &team) {
+      const int i0 = team.league_rank() * G;
+      const int na = (Ni - i0 < G) ? Ni - i0 : G;
+      const int nu = NR4 * NK;    // values of one atom in scratch
+      t_scratch scr(team.team_scratch(level), static_cast<size_t>(G) * per_atom);
+      KK_FLOAT *us = scr.data();
+
+      Kokkos::parallel_for(Kokkos::TeamThreadRange(team, na * nu), [&](const int x) {
+        const int g = x / nu;
+        const int y = x % nu;
+        us[(g * NR4 + y / NK) * S + y % NK] = l_sumU((i0 + g) * NR * NK + y);
+      });
+      team.team_barrier();
+
+      Kokkos::parallel_for(Kokkos::TeamThreadRange(team, na * NR4 * nrow), [&](const int x) {
+        const int g = x % na;
+        const int y = x / na;
+        const int m = y % NR4;
+        const int r = y / NR4;
+        const KK_FLOAT *u = us + (g * NR4 + m) * S;
+        KK_ACC_FLOAT acc = 0.0;
+        for (int q = rw(r); q < rw(r + 1); q++)
+          acc += static_cast<KK_ACC_FLOAT>(static_cast<KK_FLOAT>(ew(4 * q + 3)) * u[ew(4 * q)] *
+                                           u[ew(4 * q + 1)] * u[ew(4 * q + 2)]);
+        d4(i0 + g + Ni * (r % nA4 + nA4 * (m + NR4 * (r / nA4)))) = static_cast<KK_FLOAT>(acc);
+      });
+    });
 }
 
 /* ----------------------------------------------------------------------
@@ -2598,7 +2758,7 @@ void PairPODKokkos<DeviceType>::base_descriptors34(t_pod_1d d3, t_pod_1d d4, int
       threebodydesc(d3, sumU, pc3, pn3, p3_active, nelements, nrbf3, nabf3_active, K3, Ni);
 
     if ((nl4 > 0) && (Nij>2))
-      fourbodydesc(d4, sumU, pa4, pb4, pc4, nelements, nrbf3, nrbf4, nabf4, K3, Q4, Ni);
+      fourbodydesc(d4, sumU, Ni);
   }
 }
 
@@ -3490,17 +3650,16 @@ void PairPODKokkos<DeviceType>::blockatom_energyforce(t_pod_1d l_ei, t_pod_1d l_
       fc_deferred = false;
     }
 #endif
-    if (!fc_done) {
-      // cleared also when no block atom has 3-body terms
-      set_array_to_zero(forcecoeff, nelements * nrbf3 * K3 * Ni);
-    }
     if (!fc_done && (Nij > 1)) {
       cb_strided(Ni);
       // per atom, as CPU pair pod (the per-atom layout of the native kernels was not masked)
       lowcoord_zero(cb3, nl3, Ni, 2);
       lowcoord_zero(cb4, nl4, Ni, 3);
-      if (nl3 > 0) threebody_forcecoeff(forcecoeff, cb3, sumU, pc3, pn3, p3_active, nelements, nrbf3, nabf3_active, K3, Ni);
-      if ((nl4 > 0) && (Nij>2)) fourbody_forcecoeff(forcecoeff, cb4, sumU, pa4, pb4, pc4, nelements, nrbf3, nrbf4, nabf4, K3, Q4, Ni);
+      // writes all force coefficients (no 4-body terms for Nij <= 2: cb4 is zero then)
+      forcecoeff34(forcecoeff, cb3, cb4, Ni);
+    } else if (!fc_done) {
+      // cleared also when no block atom has 3-body terms
+      set_array_to_zero(forcecoeff, nelements * nrbf3 * K3 * Ni);
     }
   };
   if (!fc_deferred) compute_forcecoeff();
