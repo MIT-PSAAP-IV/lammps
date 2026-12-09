@@ -336,6 +336,9 @@ class PairPODKokkos : public PairPOD {
   // of an atom's sumU/forcecoeff slice lists the 3-body terms (b, cbx, coef) and the 4-body terms
   // (a, b, cbx, coef) of fc(s); a, b are slots of the same row of sumU, cbx the cb3/cb4 row
   t_pod_1i fc3_row, fc3_ent, fc4_row, fc4_ent;
+  // gather table of fourbodydesc(): row p + nabf4*t (channel p, element triple t) lists the terms
+  // (a1, a2, a3, coef) of the 4-body descriptor, a1 <= a2 <= a3 slots of a row of sumU
+  t_pod_1i d4_row, d4_ent;
 
   t_pod_1i pq_f;         // [P3*K3] directions in {0,1,2,3}: 0->1.0, 1->u, 2->v, 3->w
 
@@ -403,8 +406,7 @@ class PairPODKokkos : public PairPOD {
   void threebodydesc(t_pod_1d d3, t_pod_1d l_sumU, t_pod_1i l_pc3, t_pod_1i l_pn3, t_pod_1i p3_active,
         int l_nelements, int l_nrbf3, int l_nabf3_active, int l_K3, const int Ni);
 
-  void fourbodydesc(t_pod_1d d4,  t_pod_1d l_sumU, t_pod_1i l_pa4, t_pod_1i l_pb4, t_pod_1i l_pc4,
-      int l_nelements, int l_nrbf3, int l_nrbf4, int l_nabf4, int l_K3, int l_Q4, int Ni);
+  void fourbodydesc(t_pod_1d d4, t_pod_1d l_sumU, int Ni);
 
   void crossdesc(t_pod_1d d12, t_pod_1d d1, t_pod_1d d2, t_pod_1i ind1, t_pod_1i ind2, int n12, int Ni);
 
