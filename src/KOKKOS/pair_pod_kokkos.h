@@ -308,7 +308,7 @@ class PairPODKokkos : public PairPOD {
   t_pod_1d rbft, drbft;  // scratch for the Bessel snapshots  nij x ns
 
   t_pod_1d sumU; // sum of radial basis functions ni x K3 x nrbfmax x nelements
-  t_pod_1d forcecoeff; // force coefficients ni x K3 x nrbfmax x nelements
+  t_pod_1d forcecoeff; // force coefficients ni x K3 x nelements x nrbf3 (nrbf3 fastest)
   t_pod_1d Proj; // PCA Projection matrix
   t_pod_1d Centroids; // centroids of the clusters
   t_pod_1d invLeftClusterRcut;   // inverse left-hand side cutoff radius for each cluster (nClusters x nelements)

@@ -1542,17 +1542,19 @@ void PairPODKokkos<DeviceType>::build_gather_tables()
 
 /* ----------------------------------------------------------------------
    fused 3- and 4-body force coefficients (gather form):
-   fc = d (3-body + 4-body energy) / d sumU, layout [i][m][k][e] as sumU.
+   fc = d (3-body + 4-body energy) / d sumU, layout [i][k][e][m] (the
+   nrbf3 values of a slot are contiguous for allbody_forces()); sumU has
+   the layout [i][m][k][e].
 
    one team per few consecutive atoms (POD_FC_ITEMS): their sumU slices
    and their cb3/cb4 coefficients are staged in scratch (rows of the U
    slices padded to an odd stride against bank conflicts), each thread
    forms whole entries fc(s) from the gather tables of
-   build_gather_tables() and writes them to scratch once, and the team then
-   stores its contiguous fc block with coalesced writes.  there is no
-   zeroing pass and no read-modify-write of fc.  the item order (m fastest,
-   then atom, then slot) lets the threads of a wavefront walk the same
-   table row.  the low-coordination tests are in cb3/cb4 (lowcoord_zero).
+   build_gather_tables() and writes them to scratch once, in the layout of
+   fc, and the team then stores its contiguous fc block with coalesced
+   writes.  there is no zeroing pass and no read-modify-write of fc.  the
+   item order (m fastest, then atom, then slot) lets the threads of a
+   wavefront walk the same table row.  the low-coordination tests are in cb3/cb4 (lowcoord_zero).
 ------------------------------------------------------------------------- */
 
 template<class DeviceType>
@@ -1567,7 +1569,7 @@ void PairPODKokkos<DeviceType>::forcecoeff34(t_pod_1d l_fc, t_pod_1d l_cb3, t_po
   const int S = NK | 1;                                    // padded scratch row stride
   const int n3 = std::max(nl3, 0), n4 = std::max(nl4, 0);
   const int nA3 = nabf3_active, nA4 = nabf4;
-  const int per_atom = 2 * NR * S + n3 + n4;               // scratch values per atom
+  const int per_atom = NR * S + NR * NK + n3 + n4;         // scratch values per atom
 
   typedef Kokkos::View<KK_FLOAT*, typename DeviceType::scratch_memory_space,
                        Kokkos::MemoryTraits<Kokkos::Unmanaged>> t_scratch;
@@ -1597,8 +1599,8 @@ void PairPODKokkos<DeviceType>::forcecoeff34(t_pod_1d l_fc, t_pod_1d l_cb3, t_po
       const int base = i0 * NR * NK;
       t_scratch scr(team.team_scratch(level), static_cast<size_t>(G) * per_atom);
       KK_FLOAT *us = scr.data();
-      KK_FLOAT *fs = us + G * NR * S;
-      KK_FLOAT *c3s = fs + G * NR * S;
+      KK_FLOAT *fs = us + G * NR * S;        // fc block of the team, layout of fc
+      KK_FLOAT *c3s = fs + G * NR * NK;
       KK_FLOAT *c4s = c3s + G * n3;
 
       Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nload), [&](const int x) {
@@ -1618,8 +1620,7 @@ void PairPODKokkos<DeviceType>::forcecoeff34(t_pod_1d l_fc, t_pod_1d l_cb3, t_po
 
       // entry s of row (g, m)
       auto entry = [&](const int g, const int m, const int s, const bool do4) {
-        const int row = (g * NR + m) * S;
-        const KK_FLOAT *u = us + row;
+        const KK_FLOAT *u = us + (g * NR + m) * S;
         KK_ACC_FLOAT acc = 0.0;
         const KK_FLOAT *c3 = c3s + g * n3 + nA3 * m;
         for (int r = r3(s); r < r3(s + 1); r++) {
@@ -1633,7 +1634,7 @@ void PairPODKokkos<DeviceType>::forcecoeff34(t_pod_1d l_fc, t_pod_1d l_cb3, t_po
             acc += static_cast<KK_ACC_FLOAT>(c * u[e4(4 * r)] * u[e4(4 * r + 1)]);
           }
         }
-        fs[row + s] = static_cast<KK_FLOAT>(acc);
+        fs[(g * NK + s) * NR + m] = static_cast<KK_FLOAT>(acc);
       };
 
       // 3- and 4-body rows m < NR4, then 3-body only rows NR4 <= m < NR
@@ -1649,7 +1650,7 @@ void PairPODKokkos<DeviceType>::forcecoeff34(t_pod_1d l_fc, t_pod_1d l_cb3, t_po
       team.team_barrier();
 
       Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nload), [&](const int x) {
-        l_fc(base + x) = fs[(x / NK) * S + x % NK];
+        l_fc(base + x) = fs[x];
       });
     });
 }
@@ -1728,13 +1729,14 @@ void PairPODKokkos<DeviceType>::fourbodydesc(t_pod_1d d4, t_pod_1d l_sumU, const
    many-body angular part for one pair, nested Horner (w -> v -> u):
    E  = sum fc*dR * u^p v^q w^r
    Du = sum fc* R * p u^(p-1) v^q w^r   (same for Dv, Dw)
-   fc(b0 + ne*mono(p,q,r) + stride*m), m < NR
-   NR = nrbf3 and MD = P3 are compile-time, so the loops over the radial
-   functions and over the monomial degrees unroll completely
+   fc[stride*mono(p,q,r) + m], m < NR: the row of a monomial is contiguous,
+   so that its loads are merged into wide (16-byte) loads.  NR = nrbf3 and
+   MD = P3 are compile-time, so the loops over the radial functions and
+   over the monomial degrees unroll completely
 ------------------------------------------------------------------------- */
-template<int NR, int MD, class ViewType>
+template<int NR, int MD>
 KOKKOS_FORCEINLINE_FUNCTION
-void pod_horner_uvw(const ViewType &fc, const int b0, const int ne, const int stride,
+void pod_horner_uvw(const KK_FLOAT *fc, const int stride,
                     const KK_FLOAT *rb, const KK_FLOAT *drb,
                     const KK_FLOAT u, const KK_FLOAT v, const KK_FLOAT w,
                     KK_ACC_FLOAT &E3, KK_ACC_FLOAT &Du, KK_ACC_FLOAT &Dv, KK_ACC_FLOAT &Dw)
@@ -1756,10 +1758,10 @@ void pod_horner_uvw(const ViewType &fc, const int b0, const int ne, const int st
 
       #pragma unroll
       for (int p = PM; p >= 0; --p) {
-        const int b = b0 + ne * pod_mono_index(p, q, r);
+        const KK_FLOAT *row = fc + stride * pod_mono_index(p, q, r);
         KK_ACC_FLOAT fcR = 0.0, fcdR = 0.0;
         pod_static_for<NR>([&](auto m) {
-          const KK_FLOAT c = fc(b + stride*m);
+          const KK_FLOAT c = row[m];
           fcR  += static_cast<KK_ACC_FLOAT>(c * rb[m]);
           fcdR += static_cast<KK_ACC_FLOAT>(c * drb[m]);
         });
@@ -1869,7 +1871,8 @@ void PairPODKokkos<DeviceType>::allbody_forces_impl(t_pod_1d l_cb2, const int Ni
 
     // many-body: radial (E) and angular (Du, Dv, Dw) components
     KK_ACC_FLOAT E, Du, Dv, Dw;
-    pod_horner_uvw<NR, MD>(l_fc, te + NeK3*NR*ia, ne, NeK3, rb, drb, u, v, w, E, Du, Dv, Dw);
+    pod_horner_uvw<NR, MD>(l_fc.data() + NR*(te + NeK3*ia), NR*ne, rb, drb, u, v, w,
+                           E, Du, Dv, Dw);
     fr += E;
 
     // Jacobian: J = d(u,v,w) / d(x,y,z) = (I - rhat rhat^T) / r
@@ -1903,7 +1906,9 @@ void PairPODKokkos<DeviceType>::allbody_forces_impl(t_pod_1d l_cb2, const int Ni
   };
 
   // without a global virial the reduction is dropped (PODNoReduce)
-  const Kokkos::RangePolicy<DeviceType> policy(0, Nij);
+  // the launch bound (256 threads, 2 blocks per CU) caps the registers of the
+  // uncapped device variant, so that the (5,4) instances keep two waves per SIMD
+  const Kokkos::RangePolicy<DeviceType, Kokkos::LaunchBounds<256, 2>> policy(0, Nij);
   if (vflag_global) {
     EV_FLOAT ev;
     Kokkos::parallel_reduce("PairPODKokkos::allbody_forces_virial", policy, body, ev);
