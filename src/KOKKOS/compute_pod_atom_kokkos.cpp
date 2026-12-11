@@ -112,6 +112,11 @@ template<class DeviceType>
 void ComputePODAtomKokkos<DeviceType>::setup_engine()
 {
   podkk = new PairPODKokkos<DeviceType>(lmp);
+  // the kernels below read the pair list, radial functions and descriptors in the
+  // layout of the portable Kokkos kernels; the native HIP kernels of pair pod/kk
+  // use other layouts (fixed-stride pairs, deferred radial functions), so the
+  // engine always runs the Kokkos versions
+  podkk->native_hip = 0;
   podkk->copy_from_pod_class(podptr);   // coeffs, Phi/Hermite, PCA, edges, index tables
 
   // engine->compute() is never called: keep its virial branches off
