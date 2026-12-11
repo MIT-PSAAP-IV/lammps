@@ -125,14 +125,15 @@ __device__ inline int pod_lowcoord(const int *numij, const int ps, const int i)
 // and qp_s (Q4) as scratch, all in LDS; called by all threads of the block, ends synchronized
 template <typename T>
 __device__ inline void forcecoeff34_atom(const FcArgs<T> &g, T *f_s, T *u_s, int *qa_s,
-                                         int *qp_s, const int i)
+                                         int *qp_s, const int i, const int nj_in = -1)
 {
   const int nelements = g.nelements, nrbf3 = g.nrbf3, nabf3_active = g.nabf3_active;
   const int K3 = g.K3, Q4 = g.Q4, ca = g.ca, cm = g.cm;
   const int S = nelements * K3 * nrbf3;
   const int base = S * i;
   const int NeK3 = nelements * K3;
-  const int nj = pod_lowcoord(g.numij, g.ps, i);    // no 3-body terms for nj <= 1, 4-body nj <= 2
+  // pairs of the atom (nj_in, or from g.numij): no 3-body terms for nj <= 1, 4-body for nj <= 2
+  const int nj = (nj_in >= 0) ? nj_in : pod_lowcoord(g.numij, g.ps, i);
 
   for (int t = threadIdx.x; t < S; t += blockDim.x) {
     u_s[t] = g.sumU[base + t];
@@ -3171,10 +3172,11 @@ __device__ __forceinline__ void lenv_weight_hf(const T pc, const T inv_rc, const
 // the cubic B-spline gate, as PodBsplineGate and EAPOD::bspline_gate(): the weights P and
 // dP/dpca of the kn <= 4 active clusters ks..ks+kn-1 (P[k] = dP[k] = 0 for k >= kn).  the
 // four bases of the interval go to the slots of their (folded) clusters with selects and
-// constant indices, summed in the order of the CPU, so that P and dP stay in registers
-template <typename T, typename TA>
-__device__ __forceinline__ int lenv_bspline(const LocalEnvArgs &a, const TA pca, const int typei,
-                                            T (&P)[4], T (&dP)[4], int &ks)
+// constant indices, summed in the order of the CPU, so that P and dP stay in registers.  A:
+// LocalEnvArgs or MegaArgs (nCls and the b* tables)
+template <typename T, typename TA, class A>
+__device__ __forceinline__ int lenv_bspline(const A &a, const TA pca, const int typei, T (&P)[4],
+                                            T (&dP)[4], int &ks)
 {
   const int K = a.nCls;
   const T *x = static_cast<const T *>(a.bx) + (K + 2) * typei;
