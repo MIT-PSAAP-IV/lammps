@@ -54,6 +54,15 @@ and *ncentroid* centroid coordinates, one per line. The coefficient
 file is generated after training the POD potential using :doc:`fitpod
 <fitpod_command>`.
 
+.. versionadded:: TBD
+
+If the parameter file sets *enable_active_learning* to 1, the
+uncertainty metrics of :doc:`compute pod/atom <compute_pod_atom>` also
+read the cluster Gram file written by :doc:`fitpod <fitpod_command>`
+(``Ta_cluster_gram.pod`` for ``Ta_coefficients.pod``).  The pair style
+reads it as well and prints a warning if it is missing, but its energies
+and forces do not depend on it.
+
 As an example, if a LAMMPS indium phosphide simulation has 4 atoms
 types, with the first two being indium and the third and fourth being
 phophorous, the pair_coeff command would look like this:
@@ -110,6 +119,11 @@ Restrictions
 This style is part of the ML-POD package.  It is only enabled if LAMMPS
 was built with that package. See the :doc:`Build package
 <Build_package>` page for more info.
+
+The KOKKOS version of this pair style supports at most 2 elements, at
+most 8 three-body radial basis functions, a three-body angular degree of
+at most 4, and a *number_of_active_clusters* of at most 8.  It stops
+with an error for larger models.
 
 Related commands
 """"""""""""""""

@@ -512,6 +512,7 @@ centric
 centro
 centroid
 Centroid
+centroids
 centroidstressflag
 centrosymmetry
 Cercignani
@@ -562,6 +563,7 @@ chirality
 Cho
 Chodera
 Choi
+Cholesky
 ChooseOffset
 chris
 Christoph
@@ -1538,6 +1540,7 @@ gradzn
 GradVidottan
 graining
 Graining
+Gram
 Grama
 grana
 granregion
@@ -1642,6 +1645,7 @@ Hennig
 henrich
 Henrich
 Herault
+Hermite
 Hermitian
 Herrmann
 Hershchel
@@ -3090,6 +3094,7 @@ Ornstein
 Orsi
 ortho
 orthogonally
+orthogonalized
 orthonormal
 orthorhombic
 Ortner
