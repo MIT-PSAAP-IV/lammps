@@ -61,11 +61,19 @@ file (i.e. ``Ta_param.pod``)
    * - rin
      - 0.5
      - REAL
-     - a real number specifies the inner cut-off radius
+     - inner cut-off radius: one value, or one value per element pair (see below)
    * - rcut
      - 5.0
      - REAL
-     - a real number specifies the outer cut-off radius
+     - outer cut-off radius: one value, or one value per element pair (see below)
+   * - number_of_bessel_parameters
+     - 3
+     - INT
+     - number of scaling parameters of the Bessel radial basis functions
+   * - bessel_parameters
+     - 1e-3 2.0 4.0
+     - REAL
+     - scaling parameters of the Bessel radial basis functions (see below)
    * - bessel_polynomial_degree
      - 4
      - INT
@@ -74,6 +82,22 @@ file (i.e. ``Ta_param.pod``)
      - 8
      - INT
      - the maximum degree of inverse radial basis functions
+   * - enable_bspline
+     - 0
+     - BOOL
+     - use cubic B-splines as two-body radial basis functions (see below)
+   * - bspline_left_open
+     - 1
+     - BOOL
+     - keep the B-splines that do not vanish at the inner cut-off
+   * - enable_hermite_spline
+     - 0
+     - BOOL
+     - evaluate the radial basis functions from cubic splines (see below)
+   * - radial_hermite_grid
+     - 1000
+     - INT
+     - number of spline nodes per element pair
    * - number_of_environment_clusters
      - 1
      - INT
@@ -82,6 +106,50 @@ file (i.e. ``Ta_param.pod``)
      - 2
      - INT
      - the number of principal components for dimensionality reduction
+   * - number_of_active_clusters
+     - 0
+     - REAL
+     - average number of clusters that contribute to the energy of an atom; 0 = all clusters (see below)
+   * - environment_gate_type
+     - 0
+     - INT
+     - ``0`` = cut-off times kernel, ``1`` = cubic B-spline gate (see below)
+   * - bspline_gate_knots
+     - centroids
+     - STRING
+     - ``centroids`` or ``uniform`` knots of the cubic B-spline gate
+   * - cluster_kernel_type
+     - 0
+     - INT
+     - ``0`` = inverse-square kernel, ``1`` = Gaussian kernel
+   * - cluster_kernel_width
+     - 0.4247
+     - REAL
+     - width of the Gaussian kernel relative to the cluster cut-off radii
+   * - cluster_kernel_softening
+     - 0.0
+     - REAL
+     - softening length of the inverse-square kernel relative to the centroid spacing
+   * - cluster_cutoff_type
+     - 0
+     - INT
+     - ``0`` = polynomial, ``1`` = infinitely smooth cut-off function of the clusters
+   * - enable_active_learning
+     - 0
+     - BOOL
+     - turns on/off uncertainty metrics for active learning (see below)
+   * - committee_size
+     - 0
+     - INT
+     - number of clusters in the committee; 0 = automatic
+   * - uq_gram_regularization
+     - 1.0e-8
+     - REAL
+     - relative regularization of the cluster Gram matrices
+   * - uq_gram_force_weight
+     - 0.0
+     - REAL
+     - weight of the forces in the cluster Gram matrices
    * - onebody
      - 1
      - BOOL
@@ -98,6 +166,14 @@ file (i.e. ``Ta_param.pod``)
      - 5
      - INT
      - angular degree for three-body potential
+   * - threebody_angular_degree_min
+     - 0
+     - INT
+     - lowest angular degree of the three-body descriptors
+   * - threebody_angular_degree_max
+     - (P3)
+     - INT
+     - highest angular degree of the three-body descriptors
    * - fourbody_number_radial_basis_functions
      - 4
      - INT
@@ -106,6 +182,14 @@ file (i.e. ``Ta_param.pod``)
      - 3
      - INT
      - angular degree for four-body potential
+   * - fourbody_angular_degree_min
+     - 0
+     - INT
+     - lowest angular degree of the four-body descriptors
+   * - fourbody_angular_degree_max
+     - (P4)
+     - INT
+     - highest angular degree of the four-body descriptors
    * - fivebody_number_radial_basis_functions
      - 0
      - INT
@@ -189,6 +273,34 @@ in the example above):
      - 1.0
      - REAL
      - a real constant specifies the weight for force in the least-squares fit
+   * - fitting_weight_stress
+     - 0.0
+     - REAL
+     - a real constant specifies the weight for stress in the least-squares fit
+   * - energy_weighting_scheme
+     - 0
+     - INT
+     - ``0`` = constant, ``1`` and ``2`` = per-configuration and per-atom weights (see below)
+   * - fitting_weight_kappa
+     - 0.0
+     - REAL
+     - relative weight of the forces for weighting schemes 1 and 2
+   * - energy_weight_shift
+     - 1.0
+     - REAL
+     - energy shift of the energy weights of scheme 1
+   * - force_weight_shift
+     - 1.0
+     - REAL
+     - shift of the force weights of schemes 1 and 2
+   * - zero_force_tol
+     - 1.0e-8
+     - REAL
+     - squared force below which an atom has a fixed weight
+   * - zero_force_weight
+     - 1.0e-3
+     - REAL
+     - fixed force weight of these atoms
    * - fitting_regularization_parameter
      - 1.0e-10
      - REAL
@@ -197,6 +309,18 @@ in the example above):
      - 0.0
      - REAL
      - couples the coefficients of neighboring environment clusters (see below)
+   * - cluster_slope_penalty
+     - 0.0
+     - REAL
+     - penalizes the slope of the cluster coefficients along the latent axis (see below)
+   * - cluster_curvature_penalty
+     - 0.0
+     - REAL
+     - penalizes the curvature of the cluster coefficients along the latent axis (see below)
+   * - cluster_min_spacing_fraction
+     - 0.0
+     - REAL
+     - minimum spacing of the cluster centroids relative to the mean spacing (see below)
    * - kmeans_initialization
      - sequential
      - STRING
@@ -240,6 +364,8 @@ successful training, a number of output files are produced, if enabled:
 * ``<basename>_test_analysis.pod`` reports detailed errors for all test configurations
 * ``<basename>_coefficients.pod`` contains the coefficients of the POD potential
 * ``<basename>_cluster_training_support.pod`` reports the number of training configurations for each environment cluster
+* ``<basename>_cluster_coefficient_slope.pod`` reports how much the coefficients change between neighboring environment clusters
+* ``<basename>_cluster_gram.pod`` contains the data for the uncertainty metrics (only with *enable_active_learning*)
 
 After training the POD potential, ``Ta_param.pod`` and
 ``<basename>_coefficients.pod`` are the two files needed to use the POD
@@ -277,6 +403,16 @@ their respective filename. If certain groups are left out of this table,
 then the globally defined weights from the ``fitting_weight_energy`` and
 ``fitting_weight_force`` keywords will be used.
 
+.. versionadded:: TBD
+
+A fourth column sets the stress weight of a group.  If it is missing,
+the global *fitting_weight_stress* is used.  The stress is read from the
+``stress`` property of the extended XYZ files.  A stress tensor that is
+exactly zero usually means that the stress was not computed (for
+example for molecules in vacuum); LAMMPS prints a warning for such
+configurations, and the stress weight of their group should then be set
+to zero.
+
 POD Potential
 """""""""""""
 
@@ -310,6 +446,104 @@ number of environment clusters specified in the first input file.
 Please see :ref:`(Nguyen2024) <Nguyen20242a>` and :ref:`(Nguyen and Sema)
 <Nguyen20243a>` for the detailed description of the per-atom POD
 descriptors.
+
+Radial basis and cut-off radii
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. versionadded:: TBD
+
+The *rin* and *rcut* keywords accept either one value for all element
+pairs or one value for each element pair.  In the second case the
+:math:`N_\mathrm{e}^2` values are given row by row in the order of the
+*species* keyword, so for two elements A and B the order is AA AB BA BB.
+For example:
+
+.. code-block:: LAMMPS
+
+   species In P
+   rin  0.8 0.9 0.9 1.0
+   rcut 5.0 5.5 5.5 6.0
+
+The Bessel radial basis functions use *number_of_bessel_parameters*
+scaling parameters, listed with *bessel_parameters*.  The default is
+three parameters, ``1e-3 2.0 4.0``; with more than three parameters,
+*bessel_parameters* must be given.
+
+With *enable_bspline* set to 1, the two-body descriptors use
+*twobody_number_radial_basis_functions* uniform cubic B-splines on the
+interval from *rin* to *rcut* instead of the orthogonalized Bessel and
+inverse functions; this requires at least 4 functions.  The three-body
+and higher descriptors keep the orthogonalized Bessel basis.  By default
+(*bspline_left_open* = 1) the B-splines that do not vanish at the inner
+cut-off are kept; with *bspline_left_open* = 0 they are removed, so all
+two-body functions vanish at *rin*.
+
+With *enable_hermite_spline* set to 1, the radial basis functions are
+not evaluated directly, but interpolated with a clamped cubic spline
+through *radial_hermite_grid* equally spaced nodes between *rin* and
+*rcut* for each element pair.  The spline matches the functions at all
+nodes and their derivatives at both ends.  This is faster for large
+numbers of radial basis functions; the interpolation error decreases
+with the fourth power of the node spacing.
+
+Angular degree windows
+^^^^^^^^^^^^^^^^^^^^^^
+
+.. versionadded:: TBD
+
+The keywords *threebody_angular_degree_min* and
+*threebody_angular_degree_max* restrict the three-body descriptors to
+the angular degrees in this range, and *fourbody_angular_degree_min*
+and *fourbody_angular_degree_max* do the same for the four-body
+descriptors.  The maximum values default to *threebody_angular_degree*
+and *fourbody_angular_degree*, respectively, and must not exceed them.
+Descriptors outside the range are not computed and have no
+coefficients.
+
+Environment gate
+^^^^^^^^^^^^^^^^
+
+.. versionadded:: TBD
+
+With more than one environment cluster, the energy of an atom is a
+weighted sum of the energies predicted by the clusters,
+:math:`E_i = c_0 + \sum_k P_k(p_i)\, \boldsymbol c_k \cdot
+\boldsymbol D_i`, where :math:`p_i` is the latent (principal component)
+coordinate of the atom and the weights :math:`P_k` sum to one.  By
+default (*number_of_active_clusters* = 0) all clusters contribute.  A
+value of at least 1.0 selects local environment-adaptive POD: each
+cluster has a cut-off on the latent axis that reaches about half of
+*number_of_active_clusters* centroid spacings to each side, so on
+average this many clusters contribute to an atom.  Local
+environment-adaptive POD requires one principal component.
+
+With *environment_gate_type* = 0 the weight of cluster :math:`k` is
+proportional to :math:`f_c(s)\, g(d)`, where :math:`d` is the distance
+of :math:`p_i` from the centroid, :math:`s` is :math:`d` divided by the
+cut-off radius of the cluster on that side, :math:`f_c` is the cut-off
+function selected by *cluster_cutoff_type* (``0``: :math:`(1 -
+s^4)^6`; ``1``: an infinitely smooth function that has no flat part),
+and :math:`g` is the kernel selected by *cluster_kernel_type*:
+
+* ``0``: :math:`g = 1/(d^2 + \epsilon_k^2)`, where :math:`\epsilon_k`
+  is *cluster_kernel_softening* times the mean distance to the
+  neighboring centroids.  Without softening an atom at a centroid
+  belongs to that cluster only.
+* ``1``: :math:`g = \exp(-d^2/(2 \sigma_k^2))`, where :math:`\sigma_k`
+  is *cluster_kernel_width* times the geometric mean of the left and
+  right cut-off radii of the cluster.  The default width makes the
+  kernel drop to one half at half the cut-off radius.
+
+With *environment_gate_type* = 1 the weights are the cubic B-spline
+basis functions with the centroids as knots, so at most four clusters
+contribute to an atom and the weights are twice continuously
+differentiable.  This requires at least 2 clusters and one principal
+component; *number_of_active_clusters* is then not used.  With
+*bspline_gate_knots* = ``uniform``, :doc:`fitpod <fitpod_command>`
+places the knots at equal spacing between the 0.1 and 99.9 percentiles
+of the latent coordinates of the training atoms instead of using the
+k-means centroids; the knots are written to the coefficient file in
+place of the centroids.
 
 Training
 """"""""
@@ -350,6 +584,33 @@ F^{\star}` is a vector of :math:`\mathcal{N}` entries obtained by
 stacking :math:`\{\boldsymbol F^{\star}_j\}_{j=1}^{J}` from top to
 bottom.
 
+Loss weighting schemes
+^^^^^^^^^^^^^^^^^^^^^^
+
+.. versionadded:: TBD
+
+The weights :math:`w_E` and :math:`w_F` above are the same for all
+configurations and atoms (*energy_weighting_scheme* = 0, the default);
+stresses are weighted with *fitting_weight_stress* and the group weight
+table.  Schemes 1 and 2 use normalized weights for each configuration
+and atom instead.  With scheme 1 the energy weight of configuration
+:math:`j` is proportional to :math:`w_{E,j} / (\bar{E}^{\star}_j -
+\bar{E}^{\star}_\mathrm{min} + \Delta_E)^2`, so configurations close to
+the lowest energy per atom :math:`\bar{E}^{\star}_\mathrm{min}` are
+fitted more closely; with scheme 2 it is proportional to the group
+energy weight :math:`w_{E,j}`.  In both schemes the force weight of atom
+:math:`n` is proportional to :math:`w_{F,j}\, e_j / (|\boldsymbol
+F^{\star}_n|^2 + \Delta_F)`, where :math:`e_j` is the energy weight of
+its configuration, and the energy, force and stress weights are each
+normalized to sum to one.  Atoms with :math:`|\boldsymbol
+F^{\star}_n|^2` below *zero_force_tol* get the fixed weight
+:math:`w_{F,j}` times *zero_force_weight* instead.  Finally, the energy
+weights are multiplied by :math:`1 - \kappa` and the force weights by
+:math:`\kappa`, where :math:`\kappa` is *fitting_weight_kappa*.  Here
+:math:`w_{E,j}` and :math:`w_{F,j}` are the energy and force weights of
+the group of configuration :math:`j`, and :math:`\Delta_E` and
+:math:`\Delta_F` are *energy_weight_shift* and *force_weight_shift*.
+
 Environment clusters
 """"""""""""""""""""
 
@@ -364,7 +625,8 @@ latent space, which often describe high-energy atomic environments, can
 contain atoms from only a few training configurations.  The coefficients
 of such clusters are then poorly determined, and adding more clusters
 can lower the training errors while raising the test errors.  Four
-keywords in the second input file control this behavior.
+keywords in the second input file control this behavior, together
+with the three keywords described at the end of this section.
 
 The *cluster_smoothing_parameter* :math:`w_S` adds the penalty
 
@@ -406,6 +668,71 @@ freed this way are used to split the clusters with the most training
 configurations, so the total number of clusters stays the same.  The
 cluster occupancy file is then rewritten from the training atoms.  This
 keyword requires a one-dimensional latent space.
+
+.. versionadded:: TBD
+
+*cluster_slope_penalty* :math:`\lambda_1` and
+*cluster_curvature_penalty* :math:`\lambda_2` add a roughness penalty on
+the coefficients :math:`c_m(p)` of each base descriptor as a function of
+the latent coordinate, sampled at the sorted centroids:
+
+.. math::
+
+    \lambda_1 W_m S \int c_m'(p)^2\,dp + \lambda_2 W_m S^3 \int c_m''(p)^2\,dp
+
+approximated with divided differences.  Here :math:`S` is the distance
+between the first and the last centroid and :math:`W_m` is the sum of
+the diagonal entries of the least-squares matrix for descriptor
+:math:`m`, so both parameters are dimensionless and do not depend on the
+number of clusters.  Unlike *cluster_smoothing_parameter*, the penalty
+accounts for unequal centroid spacings.  The curvature penalty acts over
+a length of about :math:`\lambda_2^{1/4} S`, which is printed to the
+screen.  The coefficient changes between neighboring clusters are
+written to ``<basename>_cluster_coefficient_slope.pod``.
+
+*cluster_min_spacing_fraction* (between 0 and 1) sets a minimum distance
+between neighboring centroids, as a fraction of the mean centroid
+spacing.  Closer centroids are moved apart after the k-means clustering
+and after *cluster_min_training_configs* is applied.  Very close
+centroids make the gate weights change quickly with the latent
+coordinate, which can cause large forces.  Neither this keyword nor
+*cluster_min_training_configs* is applied with uniform B-spline gate
+knots.  These three keywords require a one-dimensional latent space.
+
+Uncertainty metrics for active learning
+"""""""""""""""""""""""""""""""""""""""
+
+.. versionadded:: TBD
+
+For environment-adaptive potentials (more than one environment
+cluster), *enable_active_learning* = 1 makes :doc:`compute pod/atom
+<compute_pod_atom>` output per-atom uncertainty metrics instead of
+descriptors.  They are meant to select new configurations for training:
+
+* a committee estimate: the spread of the energies and forces predicted
+  by the coefficients of the *committee_size* clusters nearest to the
+  atom on the latent axis (by default the maximum number of active
+  clusters, at least 2), which does not depend on the gate;
+* an extrapolation grade: how far the descriptors of the atom are
+  outside the training data of the clusters that contribute to its
+  energy, measured with the Gram matrix of the training descriptors of
+  each cluster (plus *uq_gram_force_weight* times the force
+  contributions), regularized by *uq_gram_regularization* times its mean
+  diagonal entry;
+* the distance of the atom outside the range of the centroids, and the
+  magnitude of the forces that come from the gate.
+
+After the fit, :doc:`fitpod <fitpod_command>` writes the Cholesky
+factors of the Gram matrices and reference values of the metrics for
+each cluster (the 99th percentile of the extrapolation grade and the
+95th percentiles of the committee estimates over the training atoms of
+the cluster) to ``<basename>_cluster_gram.pod``.  The metrics are
+divided by these reference values, so values above 1 mark atoms that
+are less well described than most training atoms.  The file must have
+the name of the coefficient file with ``_coefficients`` replaced by
+``_cluster_gram`` and be in the same directory.  Without it the
+committee estimates are not normalized and the extrapolation grade is
+-1.  See :doc:`compute pod/atom <compute_pod_atom>` for the output.
 
 Validation
 """"""""""
