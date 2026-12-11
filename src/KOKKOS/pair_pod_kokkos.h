@@ -342,7 +342,7 @@ class PairPODKokkos : public PairPOD {
   t_pod_1d rbft, drbft;  // scratch for the Bessel snapshots  nij x ns
 
   t_pod_1d sumU; // sum of radial basis functions ni x K3 x nrbfmax x nelements
-  t_pod_1d forcecoeff; // force coefficients ni x K3 x nrbfmax x nelements
+  t_pod_1d forcecoeff; // force coefficients ni x K3 x nelements x nrbf3 (nrbf3 fastest)
   t_pod_1d Proj; // PCA Projection matrix
   t_pod_1d Centroids; // centroids of the clusters
   t_pod_1d invLeftClusterRcut;   // inverse left-hand side cutoff radius for each cluster (nClusters x nelements)
@@ -478,7 +478,9 @@ class PairPODKokkos : public PairPOD {
   void build_gather_tables();
 
   // fused 3- and 4-body force coefficients: writes every entry of fc once
-  void forcecoeff34(t_pod_1d fc, t_pod_1d cb3, t_pod_1d cb4, int Ni);
+  // km: layout [i][k][e][m] of allbody_forces(), otherwise [i][m][k][e] (native force kernels)
+  void forcecoeff34(t_pod_1d fc, t_pod_1d cb3, t_pod_1d cb4, int Ni, bool km = true);
+  bool fc_km = true;    // layout of forcecoeff written last
 
   // Fused pair forces + force tally + global/per-atom virial
   void allbody_forces(t_pod_1d l_cb2, int Ni, int Nij);
