@@ -91,6 +91,33 @@ Compute *pod/atom* produces an 2D array of size :math:`N \times M`,
 where :math:`N` is the number of atoms and :math:`M` is the number of
 descriptors. Each column corresponds to a particular POD descriptor.
 
+.. versionadded:: TBD
+
+If the parameter file sets *enable_active_learning* to 1 and the
+potential has more than one environment cluster, compute *pod/atom*
+instead produces per-atom uncertainty metrics for active learning, an
+array of size :math:`N \times 10` (see :doc:`fitpod <fitpod_command>`
+for the definitions and the cluster Gram file that normalizes them).
+The columns are:
+
+1. energy of the atom (the same as the per-atom energy of
+   :doc:`pair_style pod <pair_pod>`)
+2. committee estimate of the energy uncertainty
+3. committee estimate of the force uncertainty
+4. extrapolation grade (-1 without the cluster Gram file)
+5. magnitude of the forces that come from the environment gate
+6. distance outside the range of the centroids on the latent axis, in
+   units of the spacing of the outermost centroids (0 inside the range)
+7. latent (first principal component) coordinate of the atom
+8. index of the nearest cluster (starting at 0)
+9. index of the first cluster that contributes to the energy of the atom
+   (starting at 0)
+10. number of clusters that contribute to the energy of the atom
+
+Columns 2, 3 and 4 are divided by the reference values of the nearest
+cluster (2 and 3) or of the contributing clusters (4), so values above
+1 mark atoms that are less well described than most training atoms.
+
 Compute *podd/atom* produces an 2D array of size :math:`N \times (M * 3
 N)`. Each column corresponds to a particular derivative of a POD
 descriptor.
