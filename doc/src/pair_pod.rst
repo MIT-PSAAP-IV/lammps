@@ -123,7 +123,8 @@ was built with that package. See the :doc:`Build package
 The KOKKOS version of this pair style supports at most 2 elements, at
 most 8 three-body radial basis functions, a three-body angular degree of
 at most 4, and a *number_of_active_clusters* of at most 8.  It stops
-with an error for larger models.
+with an error for larger models, except on AMD GPUs, where the native
+GPU kernels of the KOKKOS package also run larger models.
 
 Related commands
 """"""""""""""""
